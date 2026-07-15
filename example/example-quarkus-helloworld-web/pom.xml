@@ -9,10 +9,12 @@
     <version>1.0.0-SNAPSHOT</version>
     <packaging>jar</packaging>
 
-    <name>micro-jainslee example :: HelloWorld Web (Quarkus + WAR hosting test)</name>
-    <description>Quarkus 3 REST app with JAIN SLEE HelloWorld SBB.
-        Serves static content via quarkus-undertow (META-INF/resources).
-        ra-http-server listens on port 8081 for JAIN SLEE event pipeline.</description>
+    <name>micro-jainslee example :: HelloWorld Web (Quarkus — SLEE-compliant)</name>
+    <description>
+        Quarkus 3 app with JAIN SLEE HelloWorld SBB.
+        ALL HTTP traffic goes through ra-http-server (port 8081) — no direct
+        Vert.x, no separate REST endpoints. Strict SLEE 1.1 compliance.
+    </description>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -38,25 +40,13 @@
     </dependencyManagement>
 
     <dependencies>
-        <!-- Quarkus REST + CDI + Undertow (serves static resources from META-INF/resources/) -->
-        <dependency>
-            <groupId>io.quarkus</groupId>
-            <artifactId>quarkus-rest</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>io.quarkus</groupId>
-            <artifactId>quarkus-rest-jackson</artifactId>
-        </dependency>
+        <!-- Quarkus CDI only (no REST, no Undertow — HTTP is ra-http-server's job) -->
         <dependency>
             <groupId>io.quarkus</groupId>
             <artifactId>quarkus-arc</artifactId>
         </dependency>
-        <dependency>
-            <groupId>io.quarkus</groupId>
-            <artifactId>quarkus-undertow</artifactId>
-        </dependency>
 
-        <!-- micro-jainslee -->
+        <!-- micro-jainslee core + SLEE API -->
         <dependency>
             <groupId>com.microjainslee</groupId>
             <artifactId>jainslee-core</artifactId>
@@ -74,48 +64,10 @@
             <optional>true</optional>
         </dependency>
 
-        <!-- ra-http-server: HTTP ingress -->
+        <!-- ra-http-server: THE HTTP ingress (SLEE-compliant) -->
         <dependency>
             <groupId>com.microjainslee</groupId>
             <artifactId>ra-http-server</artifactId>
-            <version>${microjainslee.version}</version>
-        </dependency>
-
-        <!-- micro-jainslee telemetry -->
-        <dependency>
-            <groupId>com.microjainslee</groupId>
-            <artifactId>jainslee-telemetry</artifactId>
-            <version>${microjainslee.version}</version>
-        </dependency>
-
-        <!-- micro-jainslee autonomous: self-healing guardian + health evaluator -->
-        <dependency>
-            <groupId>com.microjainslee</groupId>
-            <artifactId>jainslee-autonomous</artifactId>
-            <version>${microjainslee.version}</version>
-        </dependency>
-
-        <!-- micro-jainslee AI agent: LLM ops advisor (DeepSeek/OpenAI-compatible) -->
-        <dependency>
-            <groupId>com.microjainslee</groupId>
-            <artifactId>jainslee-ai</artifactId>
-            <version>${microjainslee.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>com.microjainslee</groupId>
-            <artifactId>jainslee-monitor</artifactId>
-            <version>${microjainslee.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>io.micrometer</groupId>
-            <artifactId>micrometer-registry-prometheus</artifactId>
-            <version>1.14.0</version>
-        </dependency>
-
-        <!-- ra-prometheus-exporter: Vert.x HTTP /metrics endpoint for Prometheus scraping -->
-        <dependency>
-            <groupId>com.microjainslee</groupId>
-            <artifactId>ra-prometheus-exporter</artifactId>
             <version>${microjainslee.version}</version>
         </dependency>
 

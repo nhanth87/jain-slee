@@ -23,8 +23,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Gateway MS service: HTTP SBB ingress that depends on {@code http-ra}.
- * Calls go Direct (same JVM) or via Infinispan queue (cross-process).
+ * Business MS service on {@code node-sbb}. Ingress is <em>not</em> here —
+ * the RA node gateway reaches this service via Infinispan queue
+ * ({@code /api/demo/call-sbb} on :8081).
  *
  * <p>Implements {@link SleeServiceHandler} so the jainslee-ms handler
  * registry auto-binds it — no hand-written name switch anywhere.

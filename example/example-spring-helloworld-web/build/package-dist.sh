@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Build a directory distribution for Spring Boot:
+# Digicom-ET directory dist — NEVER a WAR.
 #
-#   dist/<app>-jainslee/
+#   dist/<app>/
 #     run.sh
-#     <app>-jainslee.jar          # Spring Boot executable (fat) jar
-#     lib/                        # runtime deps for ops visibility (jainslee-*, ra-*, …)
+#     <app>.jar                 # Spring Boot executable jar
+#     lib/                      # runtime deps (ops visibility)
+#     html/                     # UI ONLY — *.html *.js *.css (no jars)
+#     configs/                  # application.properties sample, …
+#     logs/
 #
-# The fat jar is self-contained; lib/ mirrors Maven runtime deps for inspection/patching.
+# UI source: repo html/ → dist/.../html/
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,6 +41,11 @@ if [[ -z "${JAVA_HOME:-}" || ! -x "${JAVA_HOME}/bin/java" ]]; then
 fi
 export PATH="${JAVA_HOME}/bin:${PATH}"
 
+if [[ ! -d html ]]; then
+  echo "error: missing html/ (UI source — *.html *.js *.css)" >&2
+  exit 1
+fi
+
 echo "Packaging Spring Boot executable jar …"
 mvn -B -ntp package -DskipTests
 
@@ -53,19 +61,27 @@ mvn -B -ntp dependency:copy-dependencies \
   -DoverWriteReleases=false \
   -DoverWriteSnapshots=true
 
-if [[ ! -d target/lib ]]; then
-  echo "error: missing target/lib after dependency:copy-dependencies" >&2
+rm -rf "${DIST_DIR}"
+mkdir -p "${DIST_DIR}/lib" "${DIST_DIR}/html" "${DIST_DIR}/configs" "${DIST_DIR}/logs"
+cp -a target/lib/. "${DIST_DIR}/lib/"
+cp -a "${PACKAGED_JAR}" "${DIST_DIR}/${APP_NAME}.jar"
+cp -a html/. "${DIST_DIR}/html/"
+
+if [[ -f src/main/resources/application.properties ]]; then
+  cp -a src/main/resources/application.properties "${DIST_DIR}/configs/application.properties"
+fi
+if [[ -f src/main/resources/log4j2.xml ]]; then
+  cp -a src/main/resources/log4j2.xml "${DIST_DIR}/configs/log4j2.xml"
+fi
+
+if find "${DIST_DIR}/html" -name '*.jar' | grep -q .; then
+  echo "error: jars under html/ — UI must be HTML/CSS/JS only" >&2
   exit 1
 fi
 
-rm -rf "${DIST_DIR}"
-mkdir -p "${DIST_DIR}/lib"
-cp -a target/lib/. "${DIST_DIR}/lib/"
-cp -a "${PACKAGED_JAR}" "${DIST_DIR}/${APP_NAME}.jar"
-
 cat > "${DIST_DIR}/run.sh" <<EOF
 #!/usr/bin/env bash
-# Launch ${APP_NAME} (Spring Boot executable jar; lib/ for ops visibility).
+# Launch ${APP_NAME} from directory dist (UI = html/).
 set -euo pipefail
 ROOT="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 cd "\${ROOT}"
@@ -86,26 +102,29 @@ if [[ -z "\${JAVA_HOME:-}" || ! -x "\${JAVA_HOME}/bin/java" ]]; then
   exit 1
 fi
 
+mkdir -p logs
 echo "JAVA_HOME=\${JAVA_HOME}"
-echo "Starting \${ROOT}/${APP_NAME}.jar"
-echo "  UI     http://localhost:8080/"
+echo "  UI     http://localhost:8080/   (from \${ROOT}/html/)"
 echo "  health http://localhost:8080/health"
 echo "  RA     http://localhost:8081/"
 echo
-exec "\${JAVA_HOME}/bin/java" \${JAVA_OPTS:-} -jar "${APP_NAME}.jar" "\$@"
+exec "\${JAVA_HOME}/bin/java" \\
+  \${JAVA_OPTS:-} \\
+  -Dhello.html.dir="\${ROOT}/html" \\
+  -jar "${APP_NAME}.jar" \\
+  "\$@"
 EOF
 chmod +x "${DIST_DIR}/run.sh"
 
-if [[ -f src/main/resources/application.properties ]]; then
-  cp -a src/main/resources/application.properties "${DIST_DIR}/application.properties.sample"
-fi
-
 LIB_COUNT="$(find "${DIST_DIR}/lib" -name '*.jar' | wc -l | tr -d ' ')"
 echo
-echo "Distribution ready:"
+echo "Distribution ready (directory layout — not WAR):"
 echo "  ${DIST_DIR}/"
 echo "  ├── run.sh"
 echo "  ├── ${APP_NAME}.jar"
-echo "  └── lib/   (${LIB_COUNT} jars — jainslee-*, ra-*, spring-*, …)"
+echo "  ├── html/     (UI only)"
+echo "  ├── configs/"
+echo "  ├── logs/"
+echo "  └── lib/      (${LIB_COUNT} jars)"
 echo
 echo "Run:  ${DIST_DIR}/run.sh"

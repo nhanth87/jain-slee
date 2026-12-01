@@ -35,3 +35,6 @@ Thumbs.db
 design-ideas/
 logs/
 **/logs/
+
+# local agent notes (not part of the project)
+CLAUDE.md

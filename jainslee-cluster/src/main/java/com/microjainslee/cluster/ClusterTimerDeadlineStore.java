@@ -43,7 +43,10 @@ public final class ClusterTimerDeadlineStore implements TimerDeadlineStore {
     public ClusterTimerDeadlineStore(ClusterManager clusterManager) {
         Objects.requireNonNull(clusterManager, "clusterManager");
         CacheMode mode = clusterManager.isClusterMode() ? CacheMode.REPL_SYNC : CacheMode.LOCAL;
-        this.cache = clusterManager.getCache(CACHE_NAME, mode);
+        // Wait for the initial state transfer: a remove issued while this node's cache is
+        // still joining can be lost on the other replica, leaving a cancelled deadline
+        // that a survivor would re-arm after takeover.
+        this.cache = clusterManager.getCache(CACHE_NAME, mode, true);
     }
 
     @Override

@@ -42,7 +42,10 @@ public final class MapAppCorrelationCaches {
     public MapAppCorrelationCaches(ClusterManager clusterManager) {
         Objects.requireNonNull(clusterManager, "clusterManager");
         CacheMode mode = clusterManager.isClusterMode() ? CacheMode.REPL_SYNC : CacheMode.LOCAL;
-        this.cache = clusterManager.getCache(CACHE_NAME, mode);
+        // Wait for the initial state transfer: a conditional remove issued by a node
+        // whose cache is still joining (rebalance in flight) returns true but can leave
+        // the entry on the other replica for good — a stale appId → OTID mapping.
+        this.cache = clusterManager.getCache(CACHE_NAME, mode, true);
     }
 
     /** Record {@code appCorrelationId → otid}. No-op for null/blank ids. */

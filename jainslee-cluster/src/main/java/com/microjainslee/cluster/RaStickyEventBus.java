@@ -94,6 +94,8 @@ public final class RaStickyEventBus {
      * DROPS (and counts) instead of running on the caller.
      */
     private volatile java.util.concurrent.ThreadPoolExecutor mailboxExecutor;
+    /** Envelopes this mailbox delivered; only its draining thread touches it. */
+    private final ConsumedEnvelopes consumed = new ConsumedEnvelopes(MAILBOX_CAPACITY * 8);
     private final java.util.concurrent.atomic.LongAdder dropped =
             new java.util.concurrent.atomic.LongAdder();
 
@@ -210,6 +212,14 @@ public final class RaStickyEventBus {
 
     /** Runs on the mailbox thread, never on a JGroups thread. */
     private void deliverAndAck(String key, StickyEventEnvelope env) {
+        if (!consumed.firstDelivery(key)) {
+            // A repeated create notification for an envelope already delivered: see
+            // ConsumedEnvelopes. Ack it again all the same: the retried write that
+            // notified twice can also re-create the entry after the first remove.
+            LOG.debug("Duplicate notification for envelope {}: not delivered again", key);
+            removeQuietly(key);
+            return;
+        }
         try {
             if (env.isStale(System.currentTimeMillis(), maxAgeMs)) {
                 // The activity moved or expired while this was in flight. Delivering
@@ -224,11 +234,16 @@ public final class RaStickyEventBus {
             LOG.warn("[{}] sticky event delivery failed activity={} type={}: {}",
                     raName, env.activityId(), env.eventType(), e.toString(), e);
         } finally {
-            try {
-                cache.remove(key);
-            } catch (RuntimeException e) {
-                LOG.warn("[{}] sticky event ack (remove) failed for {}: {}", raName, key, e.toString());
-            }
+            removeQuietly(key);
+        }
+    }
+
+    /** The ack: remove the envelope. */
+    private void removeQuietly(String key) {
+        try {
+            cache.remove(key);
+        } catch (RuntimeException e) {
+            LOG.warn("[{}] sticky event ack (remove) failed for {}: {}", raName, key, e.toString());
         }
     }
 

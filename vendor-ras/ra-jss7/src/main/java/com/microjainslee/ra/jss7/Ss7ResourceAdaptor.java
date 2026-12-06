@@ -90,6 +90,11 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     private volatile com.microjainslee.cluster.RaHaSupport haSupport;
     private volatile TcapDialogFailoverPort failoverPort;
     private volatile SctpEndpointFailoverCoordinator endpointCoordinator;
+    /** Runs standby-link activation off the Infinispan view-change thread; null when unclustered. */
+    private volatile java.util.concurrent.ExecutorService endpointTakeoverExecutor;
+    /** JSON path: other nodes' links this node may take over (flat path derives them). */
+    private volatile java.util.List<com.microjainslee.ra.jss7.transport.StandbyLink> standbyLinks =
+            java.util.List.of();
     /** ADR 0007 D11 — forwards non-owned DTIDs to their owner; null when unclustered. */
     private volatile com.microjainslee.ra.jss7.cluster.Ss7InboundDialogRouter inboundRouter;
     /** ADR 0007 D3/D12 — activity claims + per-dialog leases (the transmit fence); null when unclustered. */
@@ -112,6 +117,17 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     /** Full jSS7-25 JSON model — multi SCTP links / multi AS. Clears flat override. */
     public void setSs7Config(Ss7Config cfg) { this.ss7Config = cfg; }
     public Ss7Config ss7Config() { return ss7Config; }
+    /**
+     * Links of other cluster nodes this node takes over when their owner leaves the
+     * cluster (SCTP endpoint failover, {@link Ss7Config} path; the flat
+     * {@link Ss7RaConfig} derives them from {@code sctpLocalEndpoints}). Wired at
+     * start, bound only after this node wins the endpoint lease. Call before
+     * {@link #raActive()}.
+     */
+    public void setStandbyLinks(java.util.List<com.microjainslee.ra.jss7.transport.StandbyLink> links) {
+        this.standbyLinks = java.util.List.copyOf(links);
+    }
+    public java.util.List<com.microjainslee.ra.jss7.transport.StandbyLink> standbyLinks() { return standbyLinks; }
     /**
      * Nextgen STP transit-plane profile. Call before {@link #raActive()}.
      * Null (default) = no transit behavior — the stack stays a terminating node.
@@ -226,7 +242,7 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     public void raActive() {
         if (!active.compareAndSet(false, true)) return;
         try {
-            this.stack = ss7Config != null ? new Ss7Stack(ss7Config) : new Ss7Stack(config);
+            this.stack = ss7Config != null ? new Ss7Stack(ss7Config, standbyLinks) : new Ss7Stack(config);
             this.stack.start();
             applyStpTransitProfile(this.stack, this.stpTransitProfile);
             if (ss7Config == null) {
@@ -617,27 +633,68 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     }
 
     private void wireEndpointCoordinator(String nodeId, Ss7DialogClusterCaches caches) {
-        if (caches == null || clusterManager == null || config == null) {
+        Ss7Stack s = stack;
+        if (caches == null || clusterManager == null || s == null) {
             endpointCoordinator = null;
             return;
         }
         try {
-            String preferred = config.resolvedLocalEndpoint();
-            List<String> endpoints = config.allLocalEndpoints();
+            List<String> owned = s.ownEndpoints();
+            List<String> endpoints = new java.util.ArrayList<>(owned);
+            for (com.microjainslee.ra.jss7.transport.StandbyLink standby : s.standbyLinks()) {
+                endpoints.add(standby.endpoint());
+            }
+            endpointTakeoverExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "ra-jss7-endpoint-takeover-" + raName);
+                t.setDaemon(true);
+                return t;
+            });
             SctpEndpointFailoverCoordinator coord = new SctpEndpointFailoverCoordinator(
-                    nodeId,
-                    endpoints,
-                    preferred,
-                    caches,
-                    clusterManager,
-                    (endpointKey, generation, takeover) -> LOG.info(
-                            "[ra-jss7] SCTP endpoint claimed endpoint={} generation={} takeover={}",
-                            endpointKey, generation, takeover));
+                    nodeId, endpoints, owned, caches, clusterManager, this::onSctpEndpointClaimed);
             coord.start();
             endpointCoordinator = coord;
         } catch (RuntimeException e) {
             LOG.warn("[ra-jss7] SCTP endpoint coordinator not started: {}", e.toString());
             endpointCoordinator = null;
+        }
+    }
+
+    /**
+     * {@link com.microjainslee.ra.jss7.cluster.SctpEndpointBinder} — called from the
+     * coordinator, on the Infinispan view-change thread for a takeover. The jSS7 bind
+     * and ASP start run on {@link #endpointTakeoverExecutor} so view handling is never
+     * held on a socket operation.
+     */
+    private void onSctpEndpointClaimed(String endpoint, long generation, boolean takeover) {
+        if (!takeover) {
+            LOG.info("[ra-jss7] SCTP endpoint claimed endpoint={} generation={} (own link)", endpoint, generation);
+            return;
+        }
+        java.util.concurrent.ExecutorService executor = endpointTakeoverExecutor;
+        if (executor == null) {
+            return;
+        }
+        executor.execute(() -> activateTakenOverEndpoint(endpoint, generation));
+    }
+
+    private void activateTakenOverEndpoint(String endpoint, long generation) {
+        Ss7Stack s = stack;
+        if (s == null) {
+            return;
+        }
+        try {
+            Ss7Stack.StandbyActivation result = s.activateStandbyLink(endpoint);
+            switch (result) {
+                case ACTIVATED -> LOG.info("[ra-jss7] took over SCTP endpoint {} generation={} — standby link up",
+                        endpoint, generation);
+                case ALREADY_ACTIVE -> LOG.info("[ra-jss7] SCTP endpoint {} generation={} already served here",
+                        endpoint, generation);
+                case NO_STANDBY_LINK -> LOG.error("[ra-jss7] won SCTP endpoint {} generation={} but no standby link "
+                        + "is configured for it — the peer's association to it stays down", endpoint, generation);
+                case NOT_STARTED -> LOG.warn("[ra-jss7] SCTP endpoint {} won while the stack is stopped", endpoint);
+            }
+        } catch (Exception e) {
+            LOG.error("[ra-jss7] taking over SCTP endpoint {} generation={} failed", endpoint, generation, e);
         }
     }
 
@@ -708,6 +765,11 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
             } catch (RuntimeException e) {
                 LOG.warn("endpoint coordinator stop failed: {}", e.toString());
             }
+        }
+        java.util.concurrent.ExecutorService takeoverExecutor = endpointTakeoverExecutor;
+        endpointTakeoverExecutor = null;
+        if (takeoverExecutor != null) {
+            takeoverExecutor.shutdownNow();
         }
         IspnStickyCommandBus bus = stickyBus;
         stickyBus = null;
@@ -861,7 +923,11 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
         return null;
     }
 
-    /** The OTID is from this node's range: the claim only fails on a partition minority. */
+    /**
+     * The OTID is from this node's range: the claim only fails on a partition minority.
+     * Asynchronous (ADR 0007 async consistency model): held locally at once, replicated
+     * behind; the transmit fence reads the local table.
+     */
     private void claimDialogLease(String dialogId) {
         com.microjainslee.cluster.RaDialogLeaseCaches dialogLeases = leases;
         long otid = dialogLeases != null ? otidOf(dialogId) : 0L;
@@ -870,7 +936,7 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
         }
         dialogLeaseKeys.put(dialogId, dialogLeaseKey(otid));
         liveDialogLeaseKeys.add(dialogLeaseKey(otid));
-        if (!dialogLeases.tryClaim(dialogLeaseKey(otid))) {
+        if (!dialogLeases.claimAsync(dialogLeaseKey(otid))) {
             LOG.warn("[ra-jss7] dialog lease for {} (otid {}) not acquired — later sends will be fenced",
                     dialogId, otid);
         }
@@ -1206,7 +1272,7 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     }
 
     private void logCmd(String label, Ss7Command cmd) {
-        LOG.info("TCAP {}: did={} target={}", label, cmd.dialogId(), cmd.targetAddress());
+        LOG.debug("TCAP {}: did={} target={}", label, cmd.dialogId(), cmd.targetAddress());
     }
 
     private static long parseOtid(String dialogId) {

@@ -13,6 +13,7 @@ package com.microjainslee.cluster;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -23,6 +24,7 @@ import org.apache.logging.log4j.Logger;
 import org.infinispan.Cache;
 import org.infinispan.configuration.cache.CacheMode;
 import org.infinispan.partitionhandling.AvailabilityException;
+import org.infinispan.partitionhandling.AvailabilityMode;
 
 /**
  * ADR 0007 D3 / D12 — leased dialog ownership and the transmit fence.
@@ -58,6 +60,21 @@ import org.infinispan.partitionhandling.AvailabilityException;
  * <p>
  * The lease cache is REPL_SYNC: every check is a local read, so the fence costs
  * one hash lookup per transmit, not a network round trip.
+ *
+ * <h2>Async consistency model (per-dialog OTID leases)</h2>
+ * The SS7 hot path never waits for replication. {@link #claimAsync} records the
+ * lease in this node's table ({@code held}) at once and replicates it in the
+ * background; a refusal found on completion (an older incarnation of this node
+ * still holds the OTID) revokes it. {@link #mayTransmit} answers from that table:
+ * the lease is ours, unexpired by our own clock, its replicated copy (a local read)
+ * is not someone else's, and the lease cache is
+ * {@link AvailabilityMode#AVAILABLE AVAILABLE} on this node — a partition minority
+ * sees {@code DEGRADED_MODE} immediately, a purely local check. The heartbeat
+ * renews asynchronously and moves the local expiry only once the cluster acked the
+ * renewal, so a node cut off from the majority stops transmitting within one TTL
+ * even if it never noticed the split. Activity claims (one MAP transaction per
+ * client activity id) and {@link #takeOver} stay synchronous: they decide between
+ * two live nodes and are off the per-message path.
  */
 public final class RaDialogLeaseCaches {
 
@@ -88,6 +105,9 @@ public final class RaDialogLeaseCaches {
     private final AtomicLong staleReleased = new AtomicLong();
     private volatile ScheduledExecutorService scheduler;
     private volatile java.util.function.Predicate<String> localLiveness;
+    /** Leases this incarnation holds, as last acknowledged (or optimistically claimed). */
+    private final ConcurrentHashMap<String, RaDialogLease> held = new ConcurrentHashMap<>();
+    private final OrderedAsyncWrites writes = new OrderedAsyncWrites();
 
     private RaDialogLeaseCaches(ClusterManager clusterManager, String raName, String localNodeId,
                                 long bootEpochMs, long leaseTtlMs, Cache<String, RaDialogLease> cache) {
@@ -179,7 +199,12 @@ public final class RaDialogLeaseCaches {
             RaDialogLease mine = RaDialogLease.claim(activityId, localNodeId, raName,
                     bootEpochMs, System.currentTimeMillis(), leaseTtlMs);
             RaDialogLease prior = cache.putIfAbsent(activityId, mine);
-            if (prior == null || prior.stillOwnedBy(localNodeId, bootEpochMs)) {
+            if (prior == null) {
+                held.put(activityId, mine);
+                return true;
+            }
+            if (prior.stillOwnedBy(localNodeId, bootEpochMs)) {
+                held.put(activityId, prior);
                 return true;
             }
             if (localNodeId.equals(prior.ownerNodeId()) && prior.ownerBootEpochMs() < bootEpochMs) {
@@ -188,6 +213,7 @@ public final class RaDialogLeaseCaches {
                 RaDialogLease next = prior.reclaimedBy(localNodeId, raName, bootEpochMs,
                         System.currentTimeMillis(), leaseTtlMs);
                 if (cache.replace(activityId, prior, next)) {
+                    held.put(activityId, next);
                     return true;
                 }
             }
@@ -198,6 +224,75 @@ public final class RaDialogLeaseCaches {
             LOG.warn("[{}] claim of {} refused: lease cache unavailable (partition minority?)", raName, activityId);
             return false;
         }
+    }
+
+    /**
+     * Claim the lease of a dialog this node just opened (its OTID is from this node's
+     * range), without waiting for replication. The lease is ours locally at once;
+     * if the cluster answers that an older incarnation of this node still holds it,
+     * that one is superseded (generation + 1); any other refusal revokes the local
+     * lease and the dialog's next transmit is fenced.
+     *
+     * @return {@code false} only when this node is already on the minority side
+     */
+    public boolean claimAsync(String activityId) {
+        if (!available()) {
+            claimsRefused.incrementAndGet();
+            LOG.warn("[{}] claim of {} refused: lease cache unavailable (partition minority?)", raName, activityId);
+            return false;
+        }
+        RaDialogLease mine = RaDialogLease.claim(activityId, localNodeId, raName,
+                bootEpochMs, System.currentTimeMillis(), leaseTtlMs);
+        // Idempotent: one dialog is claimed from more than one event (TC-BEGIN and the
+        // first event of its session). A second claim used to replace the local lease
+        // with a new object while the cache kept the first one, so the next renewal's
+        // CAS failed and revoked a lease that was ours ("renewal refused").
+        if (held.putIfAbsent(activityId, mine) != null) {
+            return true;
+        }
+        writes.submit(activityId, () -> cache.putIfAbsentAsync(activityId, mine))
+                .whenComplete((prior, error) -> onClaimAcked(activityId, mine, prior, error));
+        return true;
+    }
+
+    private void onClaimAcked(String activityId, RaDialogLease mine, RaDialogLease prior, Throwable error) {
+        if (error != null) {
+            revoke(activityId, mine, "claim not replicated: " + error);
+            return;
+        }
+        if (prior == null || prior.stillOwnedBy(localNodeId, bootEpochMs)) {
+            return;
+        }
+        if (localNodeId.equals(prior.ownerNodeId()) && prior.ownerBootEpochMs() < bootEpochMs) {
+            RaDialogLease next = prior.reclaimedBy(localNodeId, raName, bootEpochMs,
+                    System.currentTimeMillis(), leaseTtlMs);
+            writes.submit(activityId, () -> cache.replaceAsync(activityId, prior, next))
+                    .whenComplete((won, e) -> {
+                        if (e == null && Boolean.TRUE.equals(won)) {
+                            held.replace(activityId, mine, next);
+                        } else {
+                            revoke(activityId, mine, "previous incarnation's lease not superseded");
+                        }
+                    });
+            return;
+        }
+        revoke(activityId, mine, "held by " + prior);
+    }
+
+    private void revoke(String activityId, RaDialogLease mine, String why) {
+        if (held.remove(activityId, mine)) {
+            claimsRefused.incrementAndGet();
+            LOG.warn("[{}] lease {} revoked: {}", raName, activityId, why);
+        }
+    }
+
+    /**
+     * This node can reach a majority of the lease cache's members. Local state only:
+     * Infinispan's partition handling flips it to {@code DEGRADED_MODE} on the
+     * minority side as soon as the view splits.
+     */
+    public boolean available() {
+        return cache.getAdvancedCache().getAvailability() == AvailabilityMode.AVAILABLE;
     }
 
     /**
@@ -213,10 +308,35 @@ public final class RaDialogLeaseCaches {
      *         the cache is available
      */
     public boolean mayTransmit(String activityId) {
+        if (!available()) {
+            fenceBlocked.incrementAndGet();
+            LOG.warn("[{}] FENCE: not transmitting on {} — lease cache unavailable (partition minority)",
+                    raName, activityId);
+            return false;
+        }
+        RaDialogLease mine = held.get(activityId);
+        if (mine != null) {
+            // The replicated copy is a local read. Absent = our claim is still in flight.
+            // Someone else's = taken over while we were cut off (a healed zombie): revoke.
+            RaDialogLease replicated = cache.get(activityId);
+            if (replicated != null && !replicated.stillOwnedBy(localNodeId, bootEpochMs)) {
+                revoke(activityId, mine, "lease now held by " + replicated);
+                fenceBlocked.incrementAndGet();
+                LOG.warn("[{}] FENCE: not transmitting on {} — lease is {}", raName, activityId, replicated);
+                return false;
+            }
+            if (!mine.isExpired(System.currentTimeMillis())) {
+                return true;
+            }
+            fenceBlocked.incrementAndGet();
+            LOG.warn("[{}] FENCE: not transmitting on {} — lease expired without an acked renewal: {}",
+                    raName, activityId, mine);
+            return false;
+        }
         try {
             RaDialogLease lease = cache.get(activityId);
             if (lease == null) {
-                if (tryClaim(activityId)) {
+                if (claimAsync(activityId)) {
                     return true;
                 }
                 fenceBlocked.incrementAndGet();
@@ -247,11 +367,15 @@ public final class RaDialogLeaseCaches {
             RaDialogLease lease = cache.get(activityId);
             long now = System.currentTimeMillis();
             if (lease == null) {
-                boolean claimed = cache.putIfAbsent(activityId,
-                        RaDialogLease.claim(activityId, localNodeId, raName, bootEpochMs, now, leaseTtlMs)) == null;
+                RaDialogLease claim = RaDialogLease.claim(activityId, localNodeId, raName, bootEpochMs, now, leaseTtlMs);
+                boolean claimed = cache.putIfAbsent(activityId, claim) == null;
+                if (claimed) {
+                    held.put(activityId, claim);
+                }
                 return count(claimed, activityId, null);
             }
             if (lease.stillOwnedBy(localNodeId, bootEpochMs)) {
+                held.put(activityId, lease);
                 return true;
             }
             if (clusterManager.isNodePresent(lease.ownerNodeId())) {
@@ -260,6 +384,7 @@ public final class RaDialogLeaseCaches {
             RaDialogLease next = lease.reclaimedBy(localNodeId, raName, bootEpochMs, now, leaseTtlMs);
             boolean won = cache.replace(activityId, lease, next);
             if (won) {
+                held.put(activityId, next);
                 LOG.info("[{}] took over activity={} from absent node={} (gen {} -> {})",
                         raName, activityId, lease.ownerNodeId(), lease.generation(), next.generation());
             }
@@ -288,7 +413,12 @@ public final class RaDialogLeaseCaches {
             if (current == null || !current.stillOwnedBy(localNodeId, bootEpochMs)) {
                 return false;
             }
-            return cache.replace(activityId, current, current.renewed(System.currentTimeMillis(), leaseTtlMs));
+            RaDialogLease next = current.renewed(System.currentTimeMillis(), leaseTtlMs);
+            if (cache.replace(activityId, current, next)) {
+                held.put(activityId, next);
+                return true;
+            }
+            return false;
         } catch (AvailabilityException e) {
             return false;
         }
@@ -314,6 +444,18 @@ public final class RaDialogLeaseCaches {
 
     /** Dialog ended: drop our lease (only if it is still ours). */
     public void release(String activityId) {
+        RaDialogLease mine = held.remove(activityId);
+        if (mine != null) {
+            // Conditional on our latest acked value: never removes a lease another
+            // node took over meanwhile. Ordered after this lease's claim and renewals.
+            writes.submit(activityId, () -> cache.removeAsync(activityId, mine))
+                    .whenComplete((removed, e) -> {
+                        if (e != null) {
+                            LOG.debug("[{}] release of {} not replicated: {}", raName, activityId, e.toString());
+                        }
+                    });
+            return;
+        }
         try {
             RaDialogLease current = cache.get(activityId);
             if (current != null && current.stillOwnedBy(localNodeId, bootEpochMs)) {
@@ -343,24 +485,34 @@ public final class RaDialogLeaseCaches {
      * @return leases renewed by this call
      */
     public int heartbeat() {
-        int renewed = 0;
+        int renewing = 0;
         long now = System.currentTimeMillis();
         java.util.function.Predicate<String> alive = this.localLiveness;
-        for (RaDialogLease lease : localLeases()) {
+        for (Map.Entry<String, RaDialogLease> e : held.entrySet()) {
+            String id = e.getKey();
+            RaDialogLease lease = e.getValue();
             if (lease.leaseExpiresAtEpochMs() - now > leaseTtlMs / 2) {
                 continue;
             }
-            if (alive != null && !alive.test(lease.activityId())) {
-                if (cache.remove(lease.activityId(), lease)) {
+            if (alive != null && !alive.test(id)) {
+                if (held.remove(id, lease)) {
                     staleReleased.incrementAndGet();
+                    writes.submit(id, () -> cache.removeAsync(id, lease));
                 }
                 continue;
             }
-            if (cache.replace(lease.activityId(), lease, lease.renewed(now, leaseTtlMs))) {
-                renewed++;
-            }
+            RaDialogLease next = lease.renewed(now, leaseTtlMs);
+            renewing++;
+            writes.submit(id, () -> cache.replaceAsync(id, lease, next)).whenComplete((ok, err) -> {
+                if (err == null && Boolean.TRUE.equals(ok)) {
+                    held.replace(id, lease, next);         // the local expiry moves only on ack
+                } else if (err == null) {
+                    revoke(id, lease, "renewal refused: no longer ours");
+                }
+                // err (minority / timeout): keep the old expiry — the lease runs out.
+            });
         }
-        return renewed;
+        return renewing;
     }
 
     /**

@@ -94,4 +94,67 @@ public class SctpEndpointFailoverCoordinatorTest {
         assertEquals("other-node", caches.getEndpointLease("10.0.0.1:2905").ownerNodeId());
         assertEquals(0, claims.get());
     }
+
+    @Test
+    public void everyOwnedEndpointIsClaimed() {
+        List<String> endpoints = List.of("10.0.0.1:2905", "10.0.0.1:2906", "10.0.0.2:2905");
+        SctpEndpointFailoverCoordinator coord = new SctpEndpointFailoverCoordinator(
+                manager.getNodeId(), endpoints, List.of("10.0.0.1:2905", "10.0.0.1:2906"),
+                caches, manager, (ep, gen, takeover) -> { });
+        assertTrue(coord.claimPreferred());
+        assertEquals(manager.getNodeId(), caches.getEndpointLease("10.0.0.1:2905").ownerNodeId());
+        assertEquals(manager.getNodeId(), caches.getEndpointLease("10.0.0.1:2906").ownerNodeId());
+        assertEquals(null, caches.getEndpointLease("10.0.0.2:2905"));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void ownedEndpointOutsideTheClusterListIsRejected() {
+        new SctpEndpointFailoverCoordinator(manager.getNodeId(), List.of("10.0.0.1:2905"),
+                List.of("10.0.0.9:2905"), caches, manager, (ep, gen, takeover) -> { });
+    }
+
+    /**
+     * A node that took an endpoint over and restarted still holds its lease: start()
+     * must hand it back to the binder so the standby link serves it again.
+     */
+    @Test
+    public void startServesAnEndpointThisNodeAlreadyTookOver() {
+        caches.putEndpointLease(new SctpEndpointLease("10.0.0.2:2905", manager.getNodeId(), 3L,
+                System.currentTimeMillis()));
+        List<String> served = new ArrayList<>();
+        SctpEndpointFailoverCoordinator coord = new SctpEndpointFailoverCoordinator(
+                manager.getNodeId(), List.of("10.0.0.1:2905", "10.0.0.2:2905"), "10.0.0.1:2905",
+                caches, manager, (ep, gen, takeover) -> {
+                    if (takeover) {
+                        served.add(ep + "@" + gen);
+                    }
+                });
+        coord.start();
+        try {
+            assertEquals(List.of("10.0.0.2:2905@3"), served);
+        } finally {
+            coord.stop();
+        }
+    }
+
+    /** An owner that left before this node started produces no view change here: start() scans. */
+    @Test
+    public void startClaimsAnEndpointOrphanedBeforeThisNodeJoined() {
+        caches.putEndpointLease(new SctpEndpointLease("10.0.0.2:2905", "dead-node", 0L, 1L));
+        List<String> taken = new ArrayList<>();
+        SctpEndpointFailoverCoordinator coord = new SctpEndpointFailoverCoordinator(
+                manager.getNodeId(), List.of("10.0.0.1:2905", "10.0.0.2:2905"), "10.0.0.1:2905",
+                caches, manager, (ep, gen, takeover) -> {
+                    if (takeover) {
+                        taken.add(ep);
+                    }
+                });
+        coord.start();
+        try {
+            assertEquals(List.of("10.0.0.2:2905"), taken);
+            assertEquals(manager.getNodeId(), caches.getEndpointLease("10.0.0.2:2905").ownerNodeId());
+        } finally {
+            coord.stop();
+        }
+    }
 }

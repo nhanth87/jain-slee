@@ -88,6 +88,8 @@ public final class ContainerStickyEventIngress {
      * which is exactly the bug this design removes.
      */
     private volatile java.util.concurrent.ThreadPoolExecutor mailboxExecutor;
+    /** Envelopes this mailbox delivered; only its draining thread touches it. */
+    private final ConsumedEnvelopes consumed = new ConsumedEnvelopes(MAILBOX_CAPACITY * 8);
     private final java.util.concurrent.atomic.LongAdder dropped =
             new java.util.concurrent.atomic.LongAdder();
 
@@ -232,6 +234,14 @@ public final class ContainerStickyEventIngress {
 
     /** Runs on the mailbox thread, never on a JGroups thread. */
     private void deliverAndAck(String key, StickyEventEnvelope env) {
+        if (!consumed.firstDelivery(key)) {
+            // A repeated create notification for an envelope already delivered: see
+            // ConsumedEnvelopes. Ack it again all the same: the retried write that
+            // notified twice can also re-create the entry after the first remove.
+            LOG.debug("Duplicate notification for envelope {}: not delivered again", key);
+            removeQuietly(key);
+            return;
+        }
         try {
             if (env.isStale(System.currentTimeMillis(), maxAgeMs)) {
                 LOG.warn("Dropping stale ingress event activity={} type={} from node={} (age={}ms)",
@@ -244,13 +254,18 @@ public final class ContainerStickyEventIngress {
             LOG.error("Ingress event delivery failed activity={} type={} from ra={}",
                     env.activityId(), env.eventType(), env.raName(), e);
         } finally {
-            try {
-                // Mailbox semantics: remove after local delivery so a crash before
-                // the ack leaves the entry for the next re-sender / TTL sweep.
-                cache.remove(key);
-            } catch (RuntimeException e) {
-                LOG.warn("Ingress ack (remove) failed for {}: {}", key, e.toString());
-            }
+            // Mailbox semantics: remove after local delivery so a crash before
+            // the ack leaves the entry for the next re-sender / TTL sweep.
+            removeQuietly(key);
+        }
+    }
+
+    /** The ack: remove the envelope. */
+    private void removeQuietly(String key) {
+        try {
+            cache.remove(key);
+        } catch (RuntimeException e) {
+            LOG.warn("Ingress ack (remove) failed for {}: {}", key, e.toString());
         }
     }
 

@@ -53,6 +53,17 @@ public final class RaDialogLease implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
+    /** Serialized as a compact {@link ClusterValueSer} proxy, not field by field. */
+    @java.io.Serial
+    private Object writeReplace() {
+        return new ClusterValueSer(this);
+    }
+
+    @java.io.Serial
+    private void readObject(java.io.ObjectInputStream in) throws java.io.InvalidObjectException {
+        throw new java.io.InvalidObjectException("deserialized through ClusterValueSer only");
+    }
+
     private final String activityId;
     private final String ownerNodeId;
     private final String raName;

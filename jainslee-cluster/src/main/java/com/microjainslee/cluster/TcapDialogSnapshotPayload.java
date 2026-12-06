@@ -29,6 +29,17 @@ public final class TcapDialogSnapshotPayload implements Serializable {
 
     private static final long serialVersionUID = 4L;
 
+    /** Serialized as a compact {@link ClusterValueSer} proxy, not field by field. */
+    @java.io.Serial
+    private Object writeReplace() {
+        return new ClusterValueSer(this);
+    }
+
+    @java.io.Serial
+    private void readObject(java.io.ObjectInputStream in) throws java.io.InvalidObjectException {
+        throw new java.io.InvalidObjectException("deserialized through ClusterValueSer only");
+    }
+
     private final String dialogKey;
     /** App-level correlation id (SLEE activity id, e.g. {@code gmlc-<uuid>}).
      * {@code null} for inbound dialogs and legacy payloads — single-op flows. */

@@ -155,7 +155,12 @@ public final class Jss7TcapDialogFailoverPort
         }
         TcapDialogSnapshotPayload payload = toPayload(String.valueOf(localOtid), snap, appCorrelationId);
         if (clusterCaches != null) {
-            clusterCaches.putSnapshot(payload);
+            // Written behind, in the dialog's order (after its owner/meta, before its removal).
+            clusterCaches.putSnapshotAsync(payload).whenComplete((v, e) -> {
+                if (e != null) {
+                    LOG.debug("[ra-jss7] snapshot of dialog {} not replicated: {}", localOtid, e.toString());
+                }
+            });
         }
         metrics.exportOk();
         return Optional.of(payload);

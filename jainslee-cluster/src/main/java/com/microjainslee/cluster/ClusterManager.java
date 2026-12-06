@@ -131,7 +131,7 @@ public class ClusterManager {
                 "MicroSleeConfiguration is required");
         this.clusterMode = configuration.isClusterEnabled();
         this.nodeId = resolveNodeId(configuration, nodeIdOverride);
-        this.cacheManager = new DefaultCacheManager(buildGlobalConfiguration());
+        this.cacheManager = new DefaultCacheManager(initialConfiguration(), true);
         this.ownsCacheManager = true;
         LOG.info("ClusterManager created: nodeId={} clusterMode={} stack={} initialHosts={}",
                 nodeId, clusterMode, configuration.getClusterStack(),
@@ -154,6 +154,10 @@ public class ClusterManager {
                 : nodeId;
         this.clusterMode = clusterMode;
         this.ownsCacheManager = false;
+        // Only a manager with a transport can host clustered caches (ISPN000343).
+        if (clusterMode && manager.getCacheManagerConfiguration().isClustered()) {
+            ClusterListenerCaches.defineTemplates(manager);
+        }
         LOG.info("ClusterManager adopted existing manager: nodeId={} clusterMode={}",
                 this.nodeId, clusterMode);
     }
@@ -197,6 +201,20 @@ public class ClusterManager {
         } catch (IOException e) {
             throw new IllegalStateException("Could not read JGroups TCPPING stack: " + TCP_PING_STACK, e);
         }
+    }
+
+    /**
+     * Global configuration plus, in cluster mode, the {@link ClusterListenerCaches}
+     * templates — defined before the manager joins a view, so a clustered listener
+     * registered by any other member always finds its cache here.
+     */
+    private org.infinispan.configuration.parsing.ConfigurationBuilderHolder initialConfiguration() {
+        var holder = new org.infinispan.configuration.parsing.ConfigurationBuilderHolder();
+        holder.getGlobalConfigurationBuilder().read(buildGlobalConfiguration());
+        if (clusterMode) {
+            ClusterListenerCaches.defineTemplates(holder);
+        }
+        return holder;
     }
 
     private GlobalConfiguration buildGlobalConfiguration() {
@@ -357,7 +375,18 @@ public class ClusterManager {
             }
         }
         Configuration configuration = builder.build();
-        cacheManager.defineConfiguration(name, configuration);
+        Configuration predefined = cacheManager.getCacheConfiguration(name);
+        if (predefined != null && !predefined.isTemplate()) {
+            // Defined at start by ClusterListenerCaches (Infinispan refuses a second
+            // definition, ISPN000453). It must be the configuration this caller asks for.
+            if (predefined.clustering().cacheMode() != configuration.clustering().cacheMode()) {
+                throw new IllegalStateException("cache " + name + " is predefined as "
+                        + predefined.clustering().cacheMode() + ", requested "
+                        + configuration.clustering().cacheMode());
+            }
+        } else {
+            cacheManager.defineConfiguration(name, configuration);
+        }
         Cache<K, V> cache = cacheManager.getCache(name);
         declaredCaches.put(name, cache);
         return cache;

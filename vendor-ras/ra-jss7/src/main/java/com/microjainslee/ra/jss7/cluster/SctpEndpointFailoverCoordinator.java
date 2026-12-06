@@ -21,12 +21,14 @@ import org.infinispan.notifications.cachemanagerlistener.annotation.ViewChanged;
 import org.infinispan.notifications.cachemanagerlistener.event.ViewChangedEvent;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 
 /**
- * n-n SCTP endpoint fence: each RA claims one {@code ip:port}; on Infinispan
- * view change, survivors CAS-claim leases owned by departed nodes (VIP path).
+ * n-n SCTP endpoint fence: each RA claims the {@code ip:port} endpoints of its own
+ * links; on Infinispan view change, survivors CAS-claim leases owned by departed
+ * nodes and the {@link SctpEndpointBinder} brings that endpoint's link up locally.
  *
  * <p>Uses ISPN lease/CAS + generation only — no ZooKeeper.
  */
@@ -37,12 +39,13 @@ public final class SctpEndpointFailoverCoordinator {
 
     private final String localNodeId;
     private final List<String> clusterEndpoints;
-    private final String preferredEndpoint;
+    private final List<String> ownedEndpoints;
     private final Ss7DialogClusterCaches caches;
     private final ClusterManager clusterManager;
     private final SctpEndpointBinder binder;
     private volatile boolean started;
 
+    /** One owned endpoint per node — the flat {@code Ss7RaConfig} topology. */
     public SctpEndpointFailoverCoordinator(
             String localNodeId,
             List<String> clusterEndpoints,
@@ -50,16 +53,38 @@ public final class SctpEndpointFailoverCoordinator {
             Ss7DialogClusterCaches caches,
             ClusterManager clusterManager,
             SctpEndpointBinder binder) {
+        this(localNodeId, clusterEndpoints,
+                List.of(Objects.requireNonNull(preferredEndpoint, "preferredEndpoint")),
+                caches, clusterManager, binder);
+    }
+
+    /**
+     * @param clusterEndpoints every endpoint of the cluster this node knows about
+     *                         (its own plus the ones it may take over)
+     * @param ownedEndpoints   the endpoints of this node's own links; non-empty, all in
+     *                         {@code clusterEndpoints}
+     */
+    public SctpEndpointFailoverCoordinator(
+            String localNodeId,
+            List<String> clusterEndpoints,
+            Collection<String> ownedEndpoints,
+            Ss7DialogClusterCaches caches,
+            ClusterManager clusterManager,
+            SctpEndpointBinder binder) {
         this.localNodeId = Objects.requireNonNull(localNodeId, "localNodeId");
         this.clusterEndpoints = List.copyOf(Objects.requireNonNull(clusterEndpoints, "clusterEndpoints"));
-        this.preferredEndpoint = Objects.requireNonNull(preferredEndpoint, "preferredEndpoint");
+        this.ownedEndpoints = List.copyOf(Objects.requireNonNull(ownedEndpoints, "ownedEndpoints"));
         this.caches = Objects.requireNonNull(caches, "caches");
         this.clusterManager = Objects.requireNonNull(clusterManager, "clusterManager");
         this.binder = Objects.requireNonNull(binder, "binder");
-        if (!this.clusterEndpoints.contains(preferredEndpoint)) {
-            throw new IllegalArgumentException(
-                    "preferredEndpoint=" + preferredEndpoint + " not in clusterEndpoints="
-                            + this.clusterEndpoints);
+        if (this.ownedEndpoints.isEmpty()) {
+            throw new IllegalArgumentException("ownedEndpoints must not be empty");
+        }
+        for (String ep : this.ownedEndpoints) {
+            if (!this.clusterEndpoints.contains(ep)) {
+                throw new IllegalArgumentException(
+                        "owned endpoint=" + ep + " not in clusterEndpoints=" + this.clusterEndpoints);
+            }
         }
     }
 
@@ -70,8 +95,11 @@ public final class SctpEndpointFailoverCoordinator {
         claimPreferred();
         clusterManager.getCacheManager().addListener(this);
         started = true;
-        LOG.info("[ra-jss7] SCTP endpoint coordinator started node={} preferred={} endpoints={}",
-                localNodeId, preferredEndpoint, clusterEndpoints);
+        // A node may join after an owner already left (no view change will follow), or
+        // restart while still holding a taken-over endpoint's lease: scan once now.
+        reclaimOrphanedEndpoints();
+        LOG.info("[ra-jss7] SCTP endpoint coordinator started node={} owned={} endpoints={}",
+                localNodeId, ownedEndpoints, clusterEndpoints);
     }
 
     public void stop() {
@@ -93,8 +121,13 @@ public final class SctpEndpointFailoverCoordinator {
         started = false;
     }
 
+    /** First owned endpoint (the only one in the flat single-link topology). */
     public String preferredEndpoint() {
-        return preferredEndpoint;
+        return ownedEndpoints.get(0);
+    }
+
+    public List<String> ownedEndpoints() {
+        return ownedEndpoints;
     }
 
     @ViewChanged
@@ -106,8 +139,20 @@ public final class SctpEndpointFailoverCoordinator {
         reclaimOrphanedEndpoints();
     }
 
-    /** Preferred endpoint: putIfAbsent or refresh if we already own it. */
+    /**
+     * Owned endpoints: putIfAbsent, or refresh where we already own the lease.
+     *
+     * @return {@code true} when every owned endpoint is ours
+     */
     public boolean claimPreferred() {
+        boolean all = true;
+        for (String ep : ownedEndpoints) {
+            all &= claimOwned(ep);
+        }
+        return all;
+    }
+
+    private boolean claimOwned(String preferredEndpoint) {
         long now = System.currentTimeMillis();
         SctpEndpointLease existing = caches.getEndpointLease(preferredEndpoint);
         if (existing == null) {
@@ -137,8 +182,8 @@ public final class SctpEndpointFailoverCoordinator {
         List<String> claimed = new ArrayList<>();
         long now = System.currentTimeMillis();
         for (String ep : clusterEndpoints) {
-            if (ep.equals(preferredEndpoint)) {
-                continue; // preferred handled at start / refresh
+            if (ownedEndpoints.contains(ep)) {
+                continue; // own endpoints handled at start / refresh
             }
             SctpEndpointLease lease = caches.getEndpointLease(ep);
             if (lease == null) {
@@ -148,6 +193,9 @@ public final class SctpEndpointFailoverCoordinator {
                 continue;
             }
             if (localNodeId.equals(lease.ownerNodeId())) {
+                // Taken over earlier (this or a previous incarnation): keep serving it.
+                // Activation is idempotent on the binder side.
+                binder.onEndpointClaimed(ep, lease.generation(), true);
                 continue;
             }
             if (clusterManager.isNodePresent(lease.ownerNodeId())) {

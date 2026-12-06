@@ -77,20 +77,40 @@ public final class Ss7Stack {
     private final Ss7RaConfig flatCfg;     // nullable when built from full Ss7Config
     private final Ss7Config fullCfg;       // nullable when built from flat Ss7RaConfig
 
+    /** Other nodes' links this node may take over; wired at start, started only on takeover. */
+    private final List<StandbyLink> standbyLinks;
+    private final java.util.Set<String> activatedStandby = new java.util.HashSet<>();
+
     private org.restcomm.protocols.ss7.config.Ss7Stack delegate;
     private volatile boolean started;
     private volatile AdaptiveSendController congestion = AdaptiveSendController.disabled();
     private volatile StpCongestionBridge congestionBridge;
 
+    /**
+     * Flat single-link path. The other entries of {@link Ss7RaConfig#allLocalEndpoints()}
+     * become standby links to the same peer ({@link #standbyLinksFor(Ss7RaConfig)}).
+     */
     public Ss7Stack(Ss7RaConfig cfg) {
         this.flatCfg = cfg;
         this.fullCfg = null;
+        this.standbyLinks = standbyLinksFor(cfg);
     }
 
     /** Multi-link / multi-AS topology — preferred production path. */
     public Ss7Stack(Ss7Config cfg) {
+        this(cfg, List.of());
+    }
+
+    /**
+     * Multi-link topology plus the links of other cluster nodes this node may take
+     * over (SCTP endpoint failover). A standby link must not repeat a configured link
+     * name or local endpoint.
+     */
+    public Ss7Stack(Ss7Config cfg, List<StandbyLink> standbyLinks) {
         this.flatCfg = null;
         this.fullCfg = cfg;
+        this.standbyLinks = List.copyOf(standbyLinks);
+        validateStandbyLinks(cfg, this.standbyLinks);
     }
 
     // ── provider accessors (used by listener adapters / outbound sender) ──
@@ -545,6 +565,15 @@ public final class Ss7Stack {
         LOG.info("[ra-jss7] bootstrapping jSS7 stack: {}",
                 fullCfg != null ? "Ss7Config stackName=" + built.stackName() : flatCfg);
         delegate = Ss7StackBuilder.build(built);
+        try {
+            prepareStandbyLinks(delegate, built);
+        } catch (Exception e) {
+            // A standby link that cannot be wired would make the takeover fail at the
+            // worst moment; refuse to start instead.
+            delegate.stop();
+            delegate = null;
+            throw e;
+        }
         applySccpCongestionPolicy(delegate);
         declarePeerSubsystem(delegate);
         wireCongestionAdaptation(delegate);
@@ -559,8 +588,229 @@ public final class Ss7Stack {
         started = false;
         congestion = AdaptiveSendController.disabled();
         congestionBridge = null;
-        if (delegate != null) delegate.stop();
+        if (delegate != null) {
+            removeStandbyLinks(delegate);
+            delegate.stop();
+        }
+        activatedStandby.clear();
         LOG.info("[ra-jss7] jSS7 stack STOPPED");
+    }
+
+    /**
+     * Unwire every standby link before the stack stops. jSS7 SCTP management writes its
+     * state to {@code <stack>-sctp_sctp.xml} on stop and, on the next start, re-binds each
+     * server saved as started — before {@link Ss7StackBuilder} sweeps resources missing
+     * from the config. A taken-over endpoint left in that file would be bound again at
+     * boot, possibly while its owner is back. After a crash the entry can survive; the
+     * builder's orphan sweep then unbinds it right after load.
+     */
+    private void removeStandbyLinks(org.restcomm.protocols.ss7.config.Ss7Stack stack) {
+        if (standbyLinks.isEmpty()) {
+            return;
+        }
+        Management sctp = stack.sctpManagement();
+        M3UAManagementImpl m3ua = stack.m3uaManagement();
+        for (StandbyLink standby : standbyLinks) {
+            String name = standby.link().name();
+            try {
+                if (activatedStandby.contains(name)) {
+                    m3ua.stopAsp(standby.aspName());
+                }
+                m3ua.unassignAspFromAs(standby.applicationServer(), standby.aspName());
+                m3ua.destroyAspFactory(standby.aspName());
+                if (sctp.getAssociations().containsKey(name)) {
+                    Association assoc = sctp.getAssociations().get(name);
+                    if (assoc.isStarted()) {
+                        sctp.stopAssociation(name);
+                    }
+                    sctp.removeAssociation(name);
+                }
+                if (standby.isServer()) {
+                    for (org.mobicents.protocols.api.Server sv : sctp.getServers()) {
+                        if (standby.serverName().equals(sv.getName())) {
+                            if (sv.isStarted()) {
+                                sctp.stopServer(sv.getName());
+                            }
+                            sctp.removeServer(sv.getName());
+                            break;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                LOG.warn("[ra-jss7] standby link {} not fully unwired at stop: {}", name, e.toString());
+            }
+        }
+    }
+
+    // ── SCTP endpoint failover (ADR 0007) ─────────────────────
+
+    /** {@code ip:port} of every link this node owns (its configured links). */
+    public List<String> ownEndpoints() {
+        Ss7Config cfg = fullCfg != null ? fullCfg : toSs7Config(flatCfg);
+        List<String> out = new ArrayList<>();
+        if (cfg.sctp() != null && cfg.sctp().links() != null) {
+            for (Ss7Config.Link link : cfg.sctp().links()) {
+                if (link != null && link.local() != null && !out.contains(link.local())) {
+                    out.add(link.local());
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Links of other nodes this node may take over. */
+    public List<StandbyLink> standbyLinks() {
+        return standbyLinks;
+    }
+
+    /** Outcome of {@link #activateStandbyLink(String)}. */
+    public enum StandbyActivation { ACTIVATED, ALREADY_ACTIVE, NO_STANDBY_LINK, NOT_STARTED }
+
+    /**
+     * Take over the endpoint {@code ip:port}: start the standby link wired for it
+     * (SCTP server listen, or client dial-out) and its ASP. Call only after winning
+     * the endpoint lease — the previous owner must be gone, or its socket still holds
+     * the address and the bind fails.
+     *
+     * @throws Exception when jSS7 refuses to start the server or the ASP
+     */
+    public synchronized StandbyActivation activateStandbyLink(String endpoint) throws Exception {
+        if (!started || delegate == null) {
+            return StandbyActivation.NOT_STARTED;
+        }
+        StandbyLink standby = null;
+        for (StandbyLink s : standbyLinks) {
+            if (s.endpoint().equals(endpoint)) {
+                standby = s;
+                break;
+            }
+        }
+        if (standby == null) {
+            return StandbyActivation.NO_STANDBY_LINK;
+        }
+        if (activatedStandby.contains(standby.link().name())) {
+            return StandbyActivation.ALREADY_ACTIVE;
+        }
+        if (standby.isServer()) {
+            // Netty startServer() also starts the server's associations.
+            delegate.sctpManagement().startServer(standby.serverName());
+        }
+        delegate.m3uaManagement().startAsp(standby.aspName());
+        activatedStandby.add(standby.link().name());
+        LOG.info("[ra-jss7] standby link {} ({} {} -> {}) started for endpoint takeover, AS {}",
+                standby.link().name(), standby.isServer() ? "server" : "client",
+                standby.endpoint(), standby.link().peer(), standby.applicationServer());
+        return StandbyActivation.ACTIVATED;
+    }
+
+    /**
+     * Wire every standby link exactly as {@link Ss7StackBuilder} wires a configured one
+     * (SCTP server + server association, or client association; ASP created and assigned
+     * to its AS) — without starting it. Nothing binds the endpoint until
+     * {@link #activateStandbyLink(String)}.
+     */
+    private void prepareStandbyLinks(org.restcomm.protocols.ss7.config.Ss7Stack stack, Ss7Config built)
+            throws Exception {
+        if (standbyLinks.isEmpty()) {
+            return;
+        }
+        Management sctp = stack.sctpManagement();
+        M3UAManagementImpl m3ua = stack.m3uaManagement();
+        long nextAspId = 1;
+        for (org.restcomm.protocols.ss7.m3ua.AspFactory f : m3ua.getAspfactories()) {
+            if (f.getAspId() != null) {
+                nextAspId = Math.max(nextAspId, f.getAspId().getAspId() + 1);
+            }
+        }
+        java.util.Set<String> asNames = new java.util.HashSet<>();
+        for (As as : m3ua.getAppServers()) {
+            asNames.add(as.getName());
+        }
+        for (StandbyLink standby : standbyLinks) {
+            Ss7Config.Link link = standby.link();
+            if (!asNames.contains(standby.applicationServer())) {
+                throw new IllegalStateException("standby link " + link.name() + " joins AS "
+                        + standby.applicationServer() + ", which is not configured on this node");
+            }
+            IpChannelType channel = "TCP".equalsIgnoreCase(link.channel()) ? IpChannelType.TCP : IpChannelType.SCTP;
+            String[] local = splitHostPort(link.local());
+            String[] peer = splitHostPort(link.peer());
+            String[] extra = link.localSecondary() == null || link.localSecondary().isEmpty()
+                    ? null : link.localSecondary().toArray(new String[0]);
+            if (standby.isServer()) {
+                sctp.addServer(standby.serverName(), local[0], Integer.parseInt(local[1]), channel, extra);
+                sctp.addServerAssociation(peer[0], Integer.parseInt(peer[1]), standby.serverName(),
+                        link.name(), channel);
+            } else {
+                sctp.addAssociation(local[0], Integer.parseInt(local[1]), peer[0], Integer.parseInt(peer[1]),
+                        link.name(), channel, extra);
+            }
+            long aspId = link.aspId() != null ? link.aspId() : nextAspId++;
+            boolean heartbeat = link.heartbeat() != null && link.heartbeat();
+            m3ua.createAspFactory(standby.aspName(), link.name(), aspId, heartbeat);
+            m3ua.assignAspToAs(standby.applicationServer(), standby.aspName());
+            LOG.info("[ra-jss7] standby link {} wired ({} {} -> {}, AS {}) — not started",
+                    link.name(), standby.isServer() ? "server" : "client", link.local(), link.peer(),
+                    standby.applicationServer());
+        }
+    }
+
+    private static void validateStandbyLinks(Ss7Config cfg, List<StandbyLink> standbyLinks) {
+        java.util.Set<String> names = new java.util.HashSet<>();
+        java.util.Set<String> endpoints = new java.util.HashSet<>();
+        if (cfg != null && cfg.sctp() != null && cfg.sctp().links() != null) {
+            for (Ss7Config.Link link : cfg.sctp().links()) {
+                names.add(link.name());
+                endpoints.add(link.local());
+            }
+        }
+        for (StandbyLink s : standbyLinks) {
+            if (!names.add(s.link().name())) {
+                throw new IllegalArgumentException("standby link name " + s.link().name()
+                        + " repeats a configured or standby link");
+            }
+            if (!endpoints.add(s.endpoint())) {
+                throw new IllegalArgumentException("standby link " + s.link().name() + " endpoint "
+                        + s.endpoint() + " repeats a configured or standby endpoint");
+            }
+        }
+    }
+
+    /**
+     * Flat config: every cluster endpoint other than this node's own dials the same
+     * peer from that endpoint — the link the owning node runs — on {@code AS1}.
+     */
+    static List<StandbyLink> standbyLinksFor(Ss7RaConfig cfg) {
+        if (cfg == null) {
+            return List.of();
+        }
+        String own = cfg.resolvedLocalEndpoint();
+        List<StandbyLink> out = new ArrayList<>();
+        for (String ep : cfg.allLocalEndpoints()) {
+            if (ep == null || ep.equals(own)) {
+                continue;
+            }
+            var link = new Ss7Config.Link(
+                    "standby-" + ep.replace(':', '-'),
+                    ep,
+                    cfg.peerIp() + ":" + cfg.peerPort(),
+                    List.of(),
+                    cfg.ipChannelType().toLowerCase(),
+                    "client",
+                    null,
+                    null,
+                    null);
+            out.add(new StandbyLink(link, "AS1"));
+        }
+        return List.copyOf(out);
+    }
+
+    private static String[] splitHostPort(String hostPort) {
+        int i = hostPort.lastIndexOf(':');
+        if (i <= 0 || i == hostPort.length() - 1) {
+            throw new IllegalArgumentException("expected ip:port, got " + hostPort);
+        }
+        return new String[] { hostPort.substring(0, i), hostPort.substring(i + 1) };
     }
 
     /**

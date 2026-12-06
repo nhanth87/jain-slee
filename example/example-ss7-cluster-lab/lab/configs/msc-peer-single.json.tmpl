@@ -1,0 +1,94 @@
+{
+  "stackName": "msc-peer",
+  "protocols": {
+    "map": true,
+    "cap": false
+  },
+  "sctp": {
+    "backend": "NETTY_KERNEL",
+    "connectDelay": 1000,
+    "workerThreads": 16,
+    "links": [
+      {
+        "name": "toNode1",
+        "local": "${MSC_HOST}:9101",
+        "peer": "${NODE1_HOST}:8011"
+      }
+    ]
+  },
+  "m3ua": {
+    "deliveryThreads": 32,
+    "as": [
+      {
+        "name": "AS1",
+        "mode": "loadshare",
+        "functionality": "ipsp",
+        "ipsp": "client",
+        "routingContext": 101,
+        "networkAppearance": 102,
+        "links": [
+          "toNode1"
+        ]
+      }
+    ],
+    "routes": [
+      {
+        "to": {
+          "dpc": 2,
+          "opc": 1,
+          "si": 3
+        },
+        "via": "AS1"
+      }
+    ]
+  },
+  "sccp": {
+    "localPoints": [
+      {
+        "pc": 1,
+        "networkIndicator": "national",
+        "networkId": 0,
+        "reachablePointCodes": [
+          2
+        ]
+      }
+    ],
+    "routing": [
+      {
+        "from": "remote",
+        "match": {
+          "gt": "*/"
+        },
+        "to": {
+          "pc": 1
+        }
+      },
+      {
+        "from": "local",
+        "match": {
+          "gt": "*/"
+        },
+        "to": {
+          "pc": 2
+        }
+      }
+    ]
+  },
+  "tcap": {
+    "dialogIdleTimeout": 10000,
+    "invokeTimeout": 5000,
+    "maxDialogs": 100000
+  },
+  "services": [
+    {
+      "name": "msc",
+      "ssn": 8,
+      "protocol": "map"
+    },
+    {
+      "name": "ussd",
+      "ssn": 147,
+      "protocol": "map"
+    }
+  ]
+}

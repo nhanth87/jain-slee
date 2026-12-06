@@ -69,6 +69,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -116,6 +118,8 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
     private final SbbLifecycleManager sbbLifecycleManager = new SbbLifecycleManager();
     private final ConcurrentHashMap<String, SimpleSbbLocalObject> sbbs =
             new ConcurrentHashMap<String, SimpleSbbLocalObject>();
+    /** Entities being created, by id: see {@link #acquireEntity(String, Class, EventMask, ServiceID, boolean)}. */
+    private final ConcurrentHashMap<String, EntityCreation> entityCreations = new ConcurrentHashMap<>();
     /**
      * GOAL 2 — deterministic root-SBB fallback. {@link #sbbs} is a
      * ConcurrentHashMap whose iteration order is undefined, so the legacy
@@ -1411,22 +1415,92 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
         }
     }
 
+    /**
+     * Acquire an entity of a registered type with that type's default event mask
+     * ({@link SbbTypePoolConfig#getDefaultEventMask()}, ACCEPT_ALL unless configured).
+     * {@link #mapEventToSbb} creates its entities here: an explicit ACCEPT_ALL used to
+     * override the type's mask, so a masked SBB still got every event of its activity.
+     */
     public SimpleSbbLocalObject acquireEntity(String id, Class<? extends Sbb> type) {
-        return acquireEntity(id, type, EventMask.ACCEPT_ALL,
+        return acquireEntity(id, type, null,
                 new ServiceID(id, "com.microjainslee", "1.0"));
     }
 
     public SimpleSbbLocalObject acquireEntity(String id, Class<? extends Sbb> type,
             EventMask mask, ServiceID serviceID) {
+        return acquireEntity(id, type, mask, serviceID, true);
+    }
+
+    /**
+     * @param rootCandidate whether the entity may become the root of <em>another</em>
+     *        activity through the initial-event fallback ({@link #firstMaskAcceptingSbb}).
+     *        True for entities the application acquires itself (a shared gateway SBB);
+     *        false for the per-activity entities {@link #mapEventToSbb} creates — one
+     *        dialog's entity must never receive another dialog's events, and the
+     *        fallback scan must not grow with the number of live activities.
+     */
+    private SimpleSbbLocalObject acquireEntity(String id, Class<? extends Sbb> type,
+            EventMask mask, ServiceID serviceID, boolean rootCandidate) {
         if (state != State.STARTED) {
             throw new IllegalStateException("Container must be started before acquiring SBB entities");
         }
         if (id == null || type == null) {
             throw new IllegalArgumentException("id and type are required");
         }
-        if (sbbs.containsKey(id)) {
-            return sbbs.get(id);
+        SimpleSbbLocalObject existing = sbbs.get(id);
+        if (existing != null) {
+            return existing;
         }
+        // Single flight per id. Producers routing the first events of one activity at the
+        // same time all found no entity and each created one: every entity was attached,
+        // and each later event of the activity was delivered to all of them
+        // (EventRouterFullRingProducerTest: 16 producers, 64 events, 112 deliveries).
+        EntityCreation mine = new EntityCreation(Thread.currentThread());
+        EntityCreation running = entityCreations.putIfAbsent(id, mine);
+        if (running != null) {
+            return running.await(id);
+        }
+        try {
+            existing = sbbs.get(id);   // created by a flight that ended after the first check
+            SimpleSbbLocalObject created = existing != null ? existing
+                    : createEntity(id, type, mask, serviceID, rootCandidate);
+            mine.result.complete(created);
+            return created;
+        } catch (RuntimeException | Error e) {
+            mine.result.completeExceptionally(e);
+            throw e;
+        } finally {
+            entityCreations.remove(id, mine);
+        }
+    }
+
+    /** An entity being created by {@code owner}; other threads asking for its id wait for it. */
+    private record EntityCreation(Thread owner, CompletableFuture<SimpleSbbLocalObject> result) {
+        EntityCreation(Thread owner) {
+            this(owner, new CompletableFuture<>());
+        }
+
+        SimpleSbbLocalObject await(String id) {
+            if (owner == Thread.currentThread()) {
+                // sbbCreate/sbbPostCreate asking for the entity it is creating.
+                throw new IllegalStateException("SBB entity " + id + " acquired while it is being created");
+            }
+            try {
+                return result.join();
+            } catch (CompletionException e) {
+                if (e.getCause() instanceof RuntimeException re) {
+                    throw re;
+                }
+                if (e.getCause() instanceof Error err) {
+                    throw err;
+                }
+                throw e;
+            }
+        }
+    }
+
+    private SimpleSbbLocalObject createEntity(String id, Class<? extends Sbb> type,
+            EventMask mask, ServiceID serviceID, boolean rootCandidate) {
         final SbbTypePool typePool = sbbTypeRegistry.require(type);
         final EventMask effectiveMask = mask != null ? mask : typePool.getDefaultEventMask();
         final Sbb sbb = typePool.borrow();
@@ -1440,7 +1514,9 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
         entityTypesById.put(id, type);
         activateEntity(id, serviceID, sbbID, localObject, entity, sbb, pooledReuse);
         sbbs.put(id, localObject);
-        sbbRegistrationOrder.addIfAbsent(id);
+        if (rootCandidate) {
+            sbbRegistrationOrder.addIfAbsent(id);
+        }
         if (autoDeployInProgress) {
             descriptorRegisteredIds.add(id);
         }
@@ -2741,7 +2817,9 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
             }
             target = sbbs.get(entityId);
             if (target == null) {
-                target = acquireEntity(entityId, type);
+                // This activity's own entity: never a root candidate for another one.
+                target = acquireEntity(entityId, type, null,
+                        new ServiceID(entityId, "com.microjainslee", "1.0"), false);
             }
             // JSLEE 1.1 §8.5 — the SLEE created this root for an initial event; it lives
             // exactly as long as something is attached to it.

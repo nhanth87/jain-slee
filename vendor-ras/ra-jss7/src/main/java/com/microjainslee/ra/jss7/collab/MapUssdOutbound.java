@@ -136,7 +136,7 @@ final class MapUssdOutbound {
                 supp.addUnstructuredSSRequest(dcs, ussd, null, null);
                 supp.send();
             }
-            LOG.info("[ra-jss7] USSD MO reply localDialog={} end={} dcs=0x{} textLen={}",
+            LOG.debug("[ra-jss7] USSD MO reply localDialog={} end={} dcs=0x{} textLen={}",
                     localId, cmd.endDialog(), Integer.toHexString(cmd.dataCoding()),
                     fitUssd(cmd.text(), dcs).length());
         } catch (MAPException | RuntimeException e) {
@@ -186,13 +186,13 @@ final class MapUssdOutbound {
             dialog.send();
             sent = true;
             if (cmd.processUnstructured()) {
-                LOG.info("[ra-jss7] USSD MAP2MAP hop sent corr={} localDialog={} hopGt={} msisdn={} dcs=0x{}",
+                LOG.debug("[ra-jss7] USSD MAP2MAP hop sent corr={} localDialog={} hopGt={} msisdn={} dcs=0x{}",
                         cmd.dialogId(), dialog.getLocalDialogId(),
                         cmd.targetAddress() == null ? "" : cmd.targetAddress().globalTitle(),
                         msisdn == null ? "" : msisdn.getAddress(),
                         Integer.toHexString(cmd.dataCoding()));
             } else {
-                LOG.info("[ra-jss7] USSD NI sent corr={} localDialog={} notify={} mscGt={} imsi={} msisdn={} dcs=0x{}",
+                LOG.debug("[ra-jss7] USSD NI sent corr={} localDialog={} notify={} mscGt={} imsi={} msisdn={} dcs=0x{}",
                         cmd.dialogId(), dialog.getLocalDialogId(), cmd.notifyOnly(),
                         cmd.targetAddress() == null ? "" : cmd.targetAddress().globalTitle(),
                         cmd.imsi() == null ? "" : cmd.imsi(),
@@ -239,7 +239,7 @@ final class MapUssdOutbound {
                 supp.addUnstructuredSSRequest(dcs, ussd, null, null);
             }
             supp.send();
-            LOG.info("[ra-jss7] USSD NI continue corr={} localDialog={} notify={} dcs=0x{} textLen={}",
+            LOG.debug("[ra-jss7] USSD NI continue corr={} localDialog={} notify={} dcs=0x{} textLen={}",
                     cmd.dialogId(), localId, cmd.notifyOnly(),
                     Integer.toHexString(cmd.dataCoding()), fitUssd(cmd.text(), dcs).length());
         } catch (MAPException | RuntimeException e) {
@@ -260,7 +260,7 @@ final class MapUssdOutbound {
         }
         try {
             d.close(cmd.prearrangedEnd());
-            LOG.info("[ra-jss7] USSD MAP close corr={} localDialog={} prearrangedEnd={}",
+            LOG.debug("[ra-jss7] USSD MAP close corr={} localDialog={} prearrangedEnd={}",
                     cmd.dialogId(), localId, cmd.prearrangedEnd());
         } catch (Exception e) {
             LOG.warn("[ra-jss7] MAP close failed id={}: {}", localId, e.toString());
@@ -348,7 +348,7 @@ final class MapUssdOutbound {
         }
         try {
             d.abort(null);
-            LOG.info("[ra-jss7] USSD MAP abort corr={} localDialog={}", cmd.dialogId(), localId);
+            LOG.debug("[ra-jss7] USSD MAP abort corr={} localDialog={}", cmd.dialogId(), localId);
         } catch (Exception e) {
             try {
                 d.release();

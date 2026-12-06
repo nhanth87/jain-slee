@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.microjainslee</groupId>
+        <artifactId>vendor-ras</artifactId>
+        <version>1.2.3-SNAPSHOT</version>
+    </parent>
+    <artifactId>ra-zalo</artifactId>
+    <packaging>jar</packaging>
+    <name>micro-jainslee :: RA Zalo Bot</name>
+    <description>Zalo Bot Platform RA (official Bot API, bot-api.zaloplatforms.com): sendMessage /
+        sendPhoto / sendSticker / sendChatAction outbound, getUpdates long-polling or webhook inbound
+        as ZaloUpdateEvent. 3-port contract; replies on a CompletableFuture or as an event.
+        JDK HttpClient + Jackson only.</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.microjainslee</groupId>
+            <artifactId>jainslee-api</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <version>2.18.2</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-api</artifactId>
+            <version>${log4j.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-core</artifactId>
+            <version>${log4j.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>junit</groupId>
+            <artifactId>junit</artifactId>
+            <version>4.13.2</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <!--
+      Binary-only distribution (owner policy 2026-11-29): the release jar ships obfuscated.
+      Opt-in so the normal `mvn -o -f vendor-ras/ra-zalo/pom.xml install` that hosts build
+      against is untouched. Build the release jar with:
+
+          mvn -f vendor-ras/ra-zalo/pom.xml -Pobfuscate package
+
+      ra-zalo is an SDK, so proguard.conf keeps the public API names and only renames the
+      private internals (see proguard.conf). Output: target/ra-zalo-<ver>-obf.jar.
+    -->
+    <profiles>
+        <profile>
+            <id>obfuscate</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>com.github.wvengen</groupId>
+                        <artifactId>proguard-maven-plugin</artifactId>
+                        <version>2.7.0</version>
+                        <executions>
+                            <execution>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>proguard</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                        <configuration>
+                            <proguardVersion>7.5.0</proguardVersion>
+                            <injar>${project.build.finalName}.jar</injar>
+                            <outjar>${project.build.finalName}-obf.jar</outjar>
+                            <obfuscate>true</obfuscate>
+                            <proguardInclude>${project.basedir}/proguard.conf</proguardInclude>
+                            <!-- Compile deps (jackson, jainslee-api, log4j-api) become -libraryjars so
+                                 ProGuard sees the full class hierarchy; they are not bundled into the jar. -->
+                            <includeDependency>true</includeDependency>
+                            <addMavenDescriptor>false</addMavenDescriptor>
+                            <libs>
+                                <lib>${java.home}/jmods/java.base.jmod</lib>
+                                <lib>${java.home}/jmods/java.net.http.jmod</lib>
+                            </libs>
+                        </configuration>
+                        <dependencies>
+                            <dependency>
+                                <groupId>com.guardsquare</groupId>
+                                <artifactId>proguard-base</artifactId>
+                                <version>7.5.0</version>
+                            </dependency>
+                        </dependencies>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+</project>

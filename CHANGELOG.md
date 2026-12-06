@@ -8,6 +8,36 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [Unreleased] — ra-llm, ra-zalo
+
+### Added
+
+- **`vendor-ras/ra-llm`** — outbound LLM chat-completion RA on the 3-port contract
+  in the standard RA shape: `LlmRaEndpoint` WRAPPER (`RaEndpointPort` + `RaCommandPort`,
+  lifecycle + dispatch, RA name `llm-ra` by default), `LlmResourceAdaptor` DELEGATE
+  (transport, shedding, circuit breaker, delivery), `command/LlmCommand` sealed
+  `OutboundCommand` (permits `ChatCompletionCommand`).
+  OpenAI-compatible `/chat/completions` (OpenAI, DeepSeek, vLLM, Ollama, LM Studio,
+  LiteLLM). `ChatCompletionCommand` replies on a `CompletableFuture` or fires
+  `ChatCompletionEvent` on activity `reqId`. Never throws, never hangs: every command
+  ends in one `ChatCompletionResult` (`OK / ERROR / TIMEOUT / UNAVAILABLE /
+  NOT_CONFIGURED`); concurrency cap sheds instead of queueing; circuit breaker with a
+  single half-open trial. Link status truth: `isEndpointReady()` only after a real
+  successful call. JDK `HttpClient` + Jackson, no Vert.x. `jainslee-ai`'s
+  `OpenAiCompatAdvisor` stays as the telemetry advisor; SBBs use this RA.
+  First consumer: Legal Consultation (`lc-host`, ConsultSbb).
+- **`vendor-ras/ra-zalo`** — Zalo RA on the 3-port contract (`ZaloRaEndpoint` WRAPPER,
+  `ZaloResourceAdaptor` DELEGATE, sealed `ZaloCommand`) for the three Zalo business
+  channels: Zalo Bot (two-way chat), Official Account v3 (follower replies) and ZNS
+  (approved templates to any Zalo phone number; `VnPhone` normalises to 84xxxxxxxxx).
+  Each command ends in exactly one `SendResult` (`OK / NOT_CONFIGURED / UNAVAILABLE /
+  REJECTED / ERROR`) on a future or as `ZaloSendResultEvent`; the RA never retries a
+  send by itself. Inbound Bot updates arrive as `ZaloUpdateEvent` from polling (dev) or
+  a fail-closed webhook (prod). JDK `HttpClient` + Jackson; optional `obfuscate` profile
+  (ProGuard) keeps the public API names.
+
+---
+
 ## [Unreleased] — 2026-08-24 — ADR 0004 Runtime Wiring Hardening (P0)
 
 ### Fixed

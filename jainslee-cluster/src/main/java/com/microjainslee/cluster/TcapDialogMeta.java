@@ -25,6 +25,17 @@ public final class TcapDialogMeta implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
+    /** Serialized as a compact {@link ClusterValueSer} proxy, not field by field. */
+    @java.io.Serial
+    private Object writeReplace() {
+        return new ClusterValueSer(this);
+    }
+
+    @java.io.Serial
+    private void readObject(java.io.ObjectInputStream in) throws java.io.InvalidObjectException {
+        throw new java.io.InvalidObjectException("deserialized through ClusterValueSer only");
+    }
+
     private final String dialogKey;
     private final long localOtid;
     private final byte[] remoteOtid;
@@ -128,6 +139,29 @@ public final class TcapDialogMeta implements Serializable {
     }
 
     /** Peer index key for {@link Ss7DialogCacheNames#TCAP_DIALOG_BY_REMOTE}. */
+    /**
+     * Same dialog state, ignoring {@link #updatedAtEpochMs()}: the tracker replicates the
+     * meta only when this is false. Writing it again for a new timestamp alone made every
+     * event of a dialog a replicated write (lab, 2026-12-04: 6.5 meta writes per USSD
+     * dialog, ~29 KB of JGroups traffic per dialog with the owner refreshes).
+     */
+    public boolean sameStateAs(TcapDialogMeta other) {
+        return other != null
+                && localOtid == other.localOtid
+                && localPc == other.localPc
+                && localSsn == other.localSsn
+                && remotePc == other.remotePc
+                && remoteSsn == other.remoteSsn
+                && generation == other.generation
+                && java.util.Arrays.equals(remoteOtid, other.remoteOtid)
+                && java.util.Objects.equals(dialogKey, other.dialogKey)
+                && java.util.Objects.equals(trState, other.trState)
+                && java.util.Objects.equals(ownerNodeId, other.ownerNodeId)
+                && java.util.Objects.equals(raName, other.raName)
+                && java.util.Objects.equals(activityName, other.activityName)
+                && java.util.Objects.equals(correlationId, other.correlationId);
+    }
+
     public String remoteIndexKey() {
         String otidHex = remoteOtid == null ? "-" : bytesToHex(remoteOtid);
         return remotePc + ":" + otidHex;

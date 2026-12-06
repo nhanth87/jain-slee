@@ -238,7 +238,7 @@ public final class MapProtocolAdapter implements Ss7ProtocolAdapter, org.restcom
                     instanceof org.restcomm.protocols.ss7.map.api.service.sms.MAPDialogSms sms) {
                 sms.addAlertServiceCentreResponse(ind.getInvokeId());
                 sms.close(false);
-                LOG.info("[ra-jss7] AlertSC auto-ack invokeId={} dialog={}",
+                LOG.debug("[ra-jss7] AlertSC auto-ack invokeId={} dialog={}",
                         ind.getInvokeId(), did(sms));
             }
         } catch (Exception e) {

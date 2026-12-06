@@ -386,7 +386,7 @@ final class MapGmlcOutbound {
         if (area && (mtLr.areaId() == null || mtLr.areaId().isBlank())) {
             throw new IllegalArgumentException("MT-LR area trigger needs areaId hex digits");
         }
-        LOG.info("[ra-jss7] PSL deferred MT-LR type={} entering={} leaving={} inside={} periodic={}",
+        LOG.debug("[ra-jss7] PSL deferred MT-LR type={} entering={} leaving={} inside={} periodic={}",
                 type, entering, leaving, inside, periodic);
         return pf.createDeferredLocationEventType(msAvailable, entering, leaving, inside, periodic);
     }
@@ -519,7 +519,7 @@ final class MapGmlcOutbound {
                     cmd.invokeId(), naEsrd, naEsrk, null, null, false, null,
                     cmd.lcsReferenceNumber());
             dialog.close(false);
-            LOG.info("[ra-jss7] SLR response localDialog={} invokeId={}", localId, cmd.invokeId());
+            LOG.debug("[ra-jss7] SLR response localDialog={} invokeId={}", localId, cmd.invokeId());
         } catch (MAPException | RuntimeException e) {
             LOG.error("[ra-jss7] SLR response failed id={}: {}", localId, e.toString());
             try {
@@ -542,7 +542,7 @@ final class MapGmlcOutbound {
 
     private void sendOnce(MAPDialog dialog, String correlation, String operation) throws MAPException {
         dialog.send();
-        LOG.info("[ra-jss7] {} sent corr={} localDialog={}",
+        LOG.debug("[ra-jss7] {} sent corr={} localDialog={}",
                 operation, correlation, dialog.getLocalDialogId());
     }
 

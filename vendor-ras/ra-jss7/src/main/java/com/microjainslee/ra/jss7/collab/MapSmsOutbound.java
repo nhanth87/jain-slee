@@ -163,7 +163,7 @@ final class MapSmsOutbound {
                     null, null, null, null, false, false);
             sms.addSendRoutingInfoForSMResponse(cmd.invokeId(), imsi, loc, null, null, null);
             sms.close(false);
-            LOG.info("[ra-jss7] SRI-SM response localDialog={} invokeId={} imsi={} mscGt={}",
+            LOG.debug("[ra-jss7] SRI-SM response localDialog={} invokeId={} imsi={} mscGt={}",
                     localId, cmd.invokeId(), cmd.imsi(), cmd.mscGt());
         } catch (MAPException | RuntimeException e) {
             LOG.error("[ra-jss7] SRI-SM response failed id={}: {}", localId, e.toString());
@@ -198,7 +198,7 @@ final class MapSmsOutbound {
                     null, null, null, false, null, false, false, null, null, false);
             dialog.send();
             sent = true;
-            LOG.info("[ra-jss7] SRI-SM sent corr={} localDialog={} msisdn={}",
+            LOG.debug("[ra-jss7] SRI-SM sent corr={} localDialog={} msisdn={}",
                     cmd.dialogId(), dialog.getLocalDialogId(), cmd.msisdn());
         } catch (MAPException | RuntimeException e) {
             if (!sent) {
@@ -240,7 +240,7 @@ final class MapSmsOutbound {
                     null, null, false, null, null);
             dialog.send();
             sent = true;
-            LOG.info("[ra-jss7] ReportSM-DeliveryStatus sent corr={} localDialog={} msisdn={} outcome={}",
+            LOG.debug("[ra-jss7] ReportSM-DeliveryStatus sent corr={} localDialog={} msisdn={} outcome={}",
                     cmd.dialogId(), dialog.getLocalDialogId(), cmd.msisdn(), outcome);
         } catch (MAPException | RuntimeException e) {
             if (!sent) {
@@ -302,7 +302,7 @@ final class MapSmsOutbound {
                     da, oa, si, false, null, null, null, false, null, null, null, null);
             dialog.send();
             sent = true;
-            LOG.info("[ra-jss7] MT-ForwardSM sent corr={} localDialog={} imsi={} lmsiLen={}",
+            LOG.debug("[ra-jss7] MT-ForwardSM sent corr={} localDialog={} imsi={} lmsiLen={}",
                     cmd.dialogId(), dialog.getLocalDialogId(), cmd.imsi(),
                     lmsiBytes == null ? 0 : lmsiBytes.length);
         } catch (MAPException | RuntimeException e) {
@@ -359,7 +359,7 @@ final class MapSmsOutbound {
                     da, oa, si, null, null, null, null);
             dialog.send();
             sent = true;
-            LOG.info("[ra-jss7] MO-ForwardSM relayed corr={} localDialog={} da={} oa={}",
+            LOG.debug("[ra-jss7] MO-ForwardSM relayed corr={} localDialog={} da={} oa={}",
                     cmd.dialogId(), dialog.getLocalDialogId(), cmd.smRpDaMsisdn(),
                     isBlank(cmd.smRpOaServiceCentreAddress()) ? cmd.smRpOaMsisdn()
                             : cmd.smRpOaServiceCentreAddress());

@@ -30,6 +30,12 @@ import java.util.concurrent.ConcurrentMap;
  * (single-JVM / R&amp;D).
  *
  * <p>Does <strong>not</strong> store jSS7 {@code DialogImpl} — only POJO meta.
+ *
+ * <p>Async consistency model (ADR 0007): the local maps are this node's truth and are
+ * updated before returning; the Infinispan mirror is written behind, in per-dialog
+ * order, and reconciled when the write completes (a first-owner race lost, or a
+ * refresh refused because another node took the dialog over). The SS7 worker threads
+ * never wait for replication.
  */
 public final class Ss7DialogOwnershipTracker {
 
@@ -76,6 +82,10 @@ public final class Ss7DialogOwnershipTracker {
 
     /**
      * Claim ownership on first sight of a dialog (inbound Begin or outbound create).
+     *
+     * <p>Idempotent: the RA opens an inbound dialog from its TC-BEGIN and again from the
+     * MAP session that BEGIN creates. A second open only merges what it adds (remote
+     * address, correlation id) — it never writes the owner again.
      */
     public void onDialogOpened(
             String dialogId,
@@ -90,19 +100,14 @@ public final class Ss7DialogOwnershipTracker {
         }
         long now = System.currentTimeMillis();
         RaDialogOwner owner = new RaDialogOwner(dialogId, localNodeId, raName, 0L, now);
-        localOwners.put(dialogId, owner);
+        RaDialogOwner already = localOwners.putIfAbsent(dialogId, owner);
+        if (already != null) {
+            updateMeta(dialogId, already, trState, remoteOtid, remotePc, remoteSsn, correlationId, now);
+            return;
+        }
         if (clusterCaches != null) {
-            if (!clusterCaches.tryPutOwnerIfAbsent(owner)) {
-                RaDialogOwner existing = clusterCaches.getOwner(dialogId);
-                if (existing != null) {
-                    if (!localNodeId.equals(existing.ownerNodeId())) {
-                        LOG.warn("[ra-jss7] dialog {} already owned by node={} — local claim lost",
-                                dialogId, existing.ownerNodeId());
-                    }
-                    localOwners.put(dialogId, existing);
-                    owner = existing;
-                }
-            }
+            clusterCaches.putOwnerIfAbsentAsync(owner)
+                    .whenComplete((existing, error) -> onOwnerFirstWrite(dialogId, owner, existing, error));
         }
         TcapDialogMeta meta = new TcapDialogMeta(
                 dialogId, localOtid, remoteOtid, localPc, localSsn, remotePc, remoteSsn,
@@ -110,12 +115,19 @@ public final class Ss7DialogOwnershipTracker {
                 owner.generation(), dialogId, correlationId, now);
         localMeta.put(dialogId, meta);
         if (clusterCaches != null) {
-            clusterCaches.putMeta(meta);
+            clusterCaches.putMetaAsync(meta);
         }
         LOG.debug("[ra-jss7] dialog opened id={} otid={} owner={}", dialogId, localOtid, localNodeId);
     }
 
-    /** Refresh meta / owner timestamp on Continue (and similar). */
+    /**
+     * Activity on a dialog (every TC-CONTINUE and MAP event, in and out). Replicates only
+     * what changed. The owner record holds nothing that changes while this node keeps the
+     * dialog — its liveness is the dialog lease's job — so it is no longer rewritten here:
+     * a refresh per event, plus the meta, was most of the ~13.5 replicated writes per USSD
+     * dialog (lab, 2026-12-04). A takeover is still noticed, by reading the replicated
+     * owner (a local read: the cache is replicated).
+     */
     public void onDialogTouched(String dialogId, String trState, byte[] remoteOtid,
                                 int remotePc, int remoteSsn) {
         if (dialogId == null || dialogId.isBlank()) {
@@ -123,8 +135,17 @@ public final class Ss7DialogOwnershipTracker {
         }
         long now = System.currentTimeMillis();
         RaDialogOwner owner = localOwners.get(dialogId);
-        if (owner == null && clusterCaches != null) {
-            owner = clusterCaches.getOwner(dialogId);
+        if (clusterCaches != null) {
+            RaDialogOwner replicated = clusterCaches.getOwner(dialogId);
+            if (owner == null) {
+                owner = replicated;
+            } else if (replicated != null && !localNodeId.equals(replicated.ownerNodeId())) {
+                if (localOwners.remove(dialogId, owner)) {
+                    LOG.warn("[ra-jss7] dialog {} no longer owned here (now {})",
+                            dialogId, replicated.ownerNodeId());
+                }
+                owner = replicated;
+            }
         }
         if (owner == null) {
             // First inbound Continue without prior open — claim locally.
@@ -132,37 +153,46 @@ public final class Ss7DialogOwnershipTracker {
                     trState, null);
             return;
         }
-        if (localNodeId.equals(owner.ownerNodeId())) {
-            RaDialogOwner refreshed = new RaDialogOwner(
-                    dialogId, owner.ownerNodeId(), owner.raName(), owner.generation(), now);
-            if (clusterCaches == null || clusterCaches.replaceOwner(owner, refreshed)) {
-                localOwners.put(dialogId, refreshed);
-                owner = refreshed;
-            } else {
-                // ADR 0007 H — someone took the dialog over. Never write back over them.
-                localOwners.remove(dialogId);
-                RaDialogOwner current = clusterCaches.getOwner(dialogId);
-                LOG.warn("[ra-jss7] dialog {} no longer owned here (now {}) — refresh dropped",
-                        dialogId, current != null ? current.ownerNodeId() : "nobody");
-                if (current != null) {
-                    owner = current;
-                }
-            }
-        }
+        updateMeta(dialogId, owner, trState, remoteOtid, remotePc, remoteSsn, null, now);
+    }
+
+    /** Merge into the dialog's meta; replicate it only when the dialog state changed. */
+    private void updateMeta(String dialogId, RaDialogOwner owner, String trState, byte[] remoteOtid,
+                            int remotePc, int remoteSsn, String correlationId, long now) {
         TcapDialogMeta previous = localMeta.get(dialogId);
         long otid = previous != null ? previous.localOtid() : parseOtid(dialogId);
         byte[] remote = remoteOtid != null ? remoteOtid
                 : (previous != null ? previous.remoteOtid() : null);
         int rpc = remotePc != 0 ? remotePc : (previous != null ? previous.remotePc() : 0);
         int rssn = remoteSsn != 0 ? remoteSsn : (previous != null ? previous.remoteSsn() : 0);
+        String correlation = correlationId != null ? correlationId
+                : (previous != null ? previous.correlationId() : null);
         TcapDialogMeta meta = new TcapDialogMeta(
                 dialogId, otid, remote, localPc, localSsn, rpc, rssn,
                 trState == null ? "Active" : trState, owner.ownerNodeId(), owner.raName(),
-                owner.generation(), dialogId, previous != null ? previous.correlationId() : null, now);
+                owner.generation(), dialogId, correlation, now);
+        if (meta.sameStateAs(previous)) {
+            return;
+        }
         localMeta.put(dialogId, meta);
         if (clusterCaches != null) {
-            clusterCaches.putMeta(meta);
+            clusterCaches.putMetaAsync(meta);
         }
+    }
+
+    private void onOwnerFirstWrite(String dialogId, RaDialogOwner mine, RaDialogOwner existing, Throwable error) {
+        if (error != null) {
+            LOG.warn("[ra-jss7] ownership of dialog {} not replicated: {}", dialogId, error.toString());
+            return;
+        }
+        if (existing == null) {
+            return;
+        }
+        if (!localNodeId.equals(existing.ownerNodeId())) {
+            LOG.warn("[ra-jss7] dialog {} already owned by node={} — local claim lost",
+                    dialogId, existing.ownerNodeId());
+        }
+        localOwners.replace(dialogId, mine, existing);
     }
 
     /** End / Abort / idle sweep — remove ownership and meta. */
@@ -173,8 +203,7 @@ public final class Ss7DialogOwnershipTracker {
         localOwners.remove(dialogId);
         localMeta.remove(dialogId);
         if (clusterCaches != null) {
-            clusterCaches.removeOwner(dialogId);
-            clusterCaches.removeMeta(dialogId);
+            clusterCaches.removeDialogAsync(dialogId);
         }
         LOG.debug("[ra-jss7] dialog closed id={}", dialogId);
     }

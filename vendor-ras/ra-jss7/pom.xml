@@ -20,9 +20,9 @@
     </description>
 
     <properties>
-        <ss7.version>9.2.11-j25</ss7.version>
+        <ss7.version>9.2.12-j25</ss7.version>
         <!-- local SCTP (ethiopia-working-dir/sctp) — must match jSS7 coral-valley / ss7-config -->
-        <sctp.version>2.27.34</sctp.version>
+        <sctp.version>2.27.35</sctp.version>
         <ss7.netty.version>4.2.11.Final</ss7.netty.version>
     </properties>
 
@@ -146,6 +146,14 @@
             <groupId>org.mobicents.protocols.sctp</groupId>
             <artifactId>sctp-backend-fstack</artifactId>
             <version>${sctp.version}</version>
+        </dependency>
+        <!-- Netty kernel SCTP (NETTY_KERNEL): the JVM-only test oracle for tests that run a
+             real jSS7 stack over lksctp. Never a runtime dependency of the RA. -->
+        <dependency>
+            <groupId>org.mobicents.protocols.sctp</groupId>
+            <artifactId>sctp-impl</artifactId>
+            <version>${sctp.version}</version>
+            <scope>test</scope>
         </dependency>
 
         <dependency>

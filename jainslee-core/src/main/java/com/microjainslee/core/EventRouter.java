@@ -236,6 +236,7 @@ public class EventRouter {
         ThreadFactory threadFactory = r -> {
             Thread t = new Thread(r, "disruptor-worker");
             t.setDaemon(true);
+            workerThread = t;
             return t;
         };
         // The router thread sleeps when there is nothing to do (no CPU burnt while idle);
@@ -283,6 +284,13 @@ public class EventRouter {
             }
         });
         this.disruptor.handleEventsWith(new EventHandler<EventWrapper>() {
+            private Sequence consumed;
+
+            @Override
+            public void setSequenceCallback(Sequence sequenceCallback) {
+                this.consumed = sequenceCallback;
+            }
+
             @Override
             public void onEvent(EventWrapper wrapper, long sequence, boolean endOfBatch) {
                 try {
@@ -290,6 +298,7 @@ public class EventRouter {
                 } finally {
                     wrapper.clear();
                     drainOverflow(sequence);
+                    releaseSlot(consumed, sequence);
                 }
             }
         });
@@ -490,12 +499,22 @@ public class EventRouter {
         }
     }
 
+    /**
+     * Publish an event from an RA (or any thread that is not the router's worker or an SBB
+     * entity thread). With the ring full the caller waits for a free slot — parked, woken
+     * by the worker as it frees one ({@link #awaitFreeSlot}).
+     */
     public void routeEvent(SleeEvent event, ActivityContextInterface aci) {
-        if (EntitySlot.onEntityThread()) {
+        if (EntitySlot.onEntityThread() || Thread.currentThread() == workerThread) {
             routeFromSbb(event, aci);
             return;
         }
-        long sequence = ringBuffer.next();
+        long sequence;
+        try {
+            sequence = ringBuffer.tryNext();
+        } catch (InsufficientCapacityException full) {
+            sequence = awaitFreeSlot();
+        }
         try {
             EventWrapper wrapper = ringBuffer.get(sequence);
             wrapper.setEvent(event);
@@ -505,6 +524,83 @@ public class EventRouter {
         }
     }
 
+    /**
+     * The single consumer of {@link #ringBuffer}. An SBB can run on it — INLINE delivery,
+     * no entity pool, or the SYNC MISSING_ENTITY fallback — and fire events from there
+     * (an RA refusing its command reports back synchronously). {@code ringBuffer.next()}
+     * on this thread with the ring full waits for a slot only this thread can free: the
+     * router and every producer behind it spun forever (lab, 2026-12-01: an ss7 node at
+     * 275% CPU for hours, its shutdown hook never finishing). It takes the non-blocking
+     * {@link #routeFromSbb} path like an entity thread.
+     */
+    private volatile Thread workerThread;
+
+    /*
+     * Back-pressure on a full ring. RingBuffer.next() waits for a slot by spinning on
+     * parkNanos(1): every blocked producer burns a slice of a core. With ~40 TCAP/MAP
+     * ingress threads blocked that way, the spinning took the CPU the worker and the SBB
+     * threads needed to drain the ring and the node collapsed (lab, 2026-12-01: 4 cores
+     * at 100%, 60-87 runnable threads, ring full at 200 TPS; 14.8% of a core per blocked
+     * producer measured in EventRouterFullRingProducerTest). Producers now park on a
+     * condition the worker signals as it frees each slot.
+     */
+    private final ReentrantLock capacityLock = new ReentrantLock();
+    private final java.util.concurrent.locks.Condition slotFreed = capacityLock.newCondition();
+    private final java.util.concurrent.atomic.AtomicInteger slotWaiters = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.LongAdder ringFullWaits = new java.util.concurrent.atomic.LongAdder();
+
+    private long awaitFreeSlot() {
+        ringFullWaits.increment();
+        boolean interrupted = false;
+        slotWaiters.incrementAndGet();        // volatile write, then tryNext reads the consumer's sequence
+        capacityLock.lock();
+        try {
+            while (true) {
+                try {
+                    return ringBuffer.tryNext();
+                } catch (InsufficientCapacityException stillFull) {
+                    // wait for the worker to free a slot
+                }
+                try {
+                    // The signal is the wake-up; the timeout only bounds a wait whose
+                    // signal went to a producer that then lost the slot to a newcomer.
+                    slotFreed.await(10, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true;       // like RingBuffer.next(): publish anyway
+                }
+            }
+        } finally {
+            capacityLock.unlock();
+            slotWaiters.decrementAndGet();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /**
+     * Worker side, after each event: free its slot at once (not at the end of the batch,
+     * which can be the whole ring) and wake a producer waiting for one.
+     */
+    private void releaseSlot(Sequence consumed, long sequence) {
+        if (consumed != null) {
+            consumed.setVolatile(sequence);   // volatile write, then read the waiter count
+        }
+        if (slotWaiters.get() > 0) {
+            capacityLock.lock();
+            try {
+                slotFreed.signal();
+            } finally {
+                capacityLock.unlock();
+            }
+        }
+    }
+
+    /** RA publishes that found the ring full and waited for a slot. */
+    public long getRingFullWaitCount() {
+        return ringFullWaits.sum();
+    }
+
     /** An event fired by an SBB while the ring was full; dispatched after {@code afterSequence}. */
     private record Overflow(SleeEvent event, ActivityContextInterface aci, long afterSequence) {}
 
@@ -512,9 +608,10 @@ public class EventRouter {
     private final java.util.concurrent.atomic.LongAdder overflowCount = new java.util.concurrent.atomic.LongAdder();
 
     /**
-     * An SBB (running on its entity thread) fired an event — typically an RA command that
-     * ends an activity. Blocking on a full ring here deadlocks in SYNC delivery: the
-     * single worker waits for this very entity. So never block: when the ring is full,
+     * An SBB (running on its entity thread, or inline on the worker itself) fired an event —
+     * typically an RA command that ends an activity. Blocking on a full ring here deadlocks:
+     * in SYNC delivery the single worker waits for this very entity, and on the worker it
+     * waits for itself. So never block: when the ring is full,
      * queue the event behind everything already claimed (the current cursor); the worker
      * dispatches it right after that sequence, which keeps JSR 240 per-activity fire order.
      * The ring being full guarantees the worker still has work up to the cursor.

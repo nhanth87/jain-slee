@@ -14,6 +14,7 @@ import org.infinispan.Cache;
 import org.infinispan.configuration.cache.CacheMode;
 
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Ensures SS7/TCAP dialog affinity caches on an existing {@link ClusterManager}
@@ -31,6 +32,7 @@ public final class Ss7DialogClusterCaches {
     private final Cache<String, TcapDialogSnapshotPayload> snapshotCache;
     private final Cache<String, Object> stickyCommandCache;
     private final Cache<String, SctpEndpointLease> endpointLeaseCache;
+    private final OrderedAsyncWrites writes = new OrderedAsyncWrites();
 
     private Ss7DialogClusterCaches(ClusterManager clusterManager) {
         this.clusterManager = clusterManager;
@@ -94,6 +96,65 @@ public final class Ss7DialogClusterCaches {
     public void putSnapshot(TcapDialogSnapshotPayload snapshot) {
         Objects.requireNonNull(snapshot, "snapshot");
         snapshotCache.put(snapshot.dialogKey(), snapshot);
+    }
+
+    // ── Async, per-dialog ordered writes (ADR 0007 async consistency model) ──
+    //
+    // The SS7 worker threads issue these and return: replication completes in the
+    // background. Every write for one dialog key (owner, meta, remote index, snapshot)
+    // goes through the same ordered lane, so a dialog's remove never overtakes its put.
+    // A takeover reads whatever has replicated: a few milliseconds of the newest state
+    // may be missing, which a crash loses anyway.
+
+    /** Write-behind of the dialog's TCAP snapshot. */
+    public CompletableFuture<Void> putSnapshotAsync(TcapDialogSnapshotPayload snapshot) {
+        Objects.requireNonNull(snapshot, "snapshot");
+        return writes.submit(snapshot.dialogKey(),
+                () -> snapshotCache.putAsync(snapshot.dialogKey(), snapshot).thenApply(v -> null));
+    }
+
+    /** Write-behind of meta and its remote index. */
+    public CompletableFuture<Void> putMetaAsync(TcapDialogMeta meta) {
+        Objects.requireNonNull(meta, "meta");
+        return writes.submit(meta.dialogKey(), () -> {
+            CompletableFuture<?> m = metaCache.putAsync(meta.dialogKey(), meta);
+            if (meta.remoteOtid() == null) {
+                return m.thenApply(v -> null);
+            }
+            return m.thenCompose(v -> byRemoteCache.putAsync(meta.remoteIndexKey(), meta.dialogKey()))
+                    .thenApply(v -> null);
+        });
+    }
+
+    /** Ownership first write; completes with the owner that was already there, or {@code null}. */
+    public CompletableFuture<RaDialogOwner> putOwnerIfAbsentAsync(RaDialogOwner owner) {
+        Objects.requireNonNull(owner, "owner");
+        return writes.submit(owner.dialogId(), () -> ownerCache.putIfAbsentAsync(owner.dialogId(), owner));
+    }
+
+    /** {@link #replaceOwner} without waiting; completes {@code false} when the record changed. */
+    public CompletableFuture<Boolean> replaceOwnerAsync(RaDialogOwner expected, RaDialogOwner next) {
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(next, "next");
+        return writes.submit(expected.dialogId(),
+                () -> ownerCache.replaceAsync(expected.dialogId(), expected, next));
+    }
+
+    /** Dialog closed: drop owner, meta, remote index and snapshot, in that dialog's order. */
+    public CompletableFuture<Void> removeDialogAsync(String dialogKey) {
+        Objects.requireNonNull(dialogKey, "dialogKey");
+        return writes.submit(dialogKey, () -> ownerCache.removeAsync(dialogKey)
+                .thenCompose(o -> metaCache.removeAsync(dialogKey))
+                .thenCompose(previous -> previous != null && previous.remoteOtid() != null
+                        ? byRemoteCache.removeAsync(previous.remoteIndexKey()).thenApply(v -> null)
+                        : CompletableFuture.completedFuture(null))
+                .thenCompose(v -> snapshotCache.removeAsync(dialogKey))
+                .thenApply(v -> null));
+    }
+
+    /** Dialog keys with a write still replicating — tests and diagnostics. */
+    public int writesInFlight() {
+        return writes.inFlightKeys();
     }
 
     public TcapDialogSnapshotPayload getSnapshot(String dialogKey) {

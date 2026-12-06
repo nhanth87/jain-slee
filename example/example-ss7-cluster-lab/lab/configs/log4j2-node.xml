@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Lab node logging. Console = what the recorded tmux pane shows: one stats line per
+     second, SCTP endpoint takeover events, and WARN/ERROR. Everything at INFO goes to
+     logs/<node>.log. -->
+<Configuration status="WARN">
+  <Appenders>
+    <Console name="console" target="SYSTEM_OUT">
+      <PatternLayout pattern="%d{HH:mm:ss.SSS} %-5level %msg%n"/>
+    </Console>
+    <RandomAccessFile name="file" fileName="${sys:lab.log.dir}/${sys:lab.node.id}.log" immediateFlush="true">
+      <PatternLayout pattern="%d{HH:mm:ss.SSS} %-5level [%t] %c{1.} %msg%n"/>
+    </RandomAccessFile>
+  </Appenders>
+  <Loggers>
+    <Logger name="lab.stats" level="INFO" additivity="false">
+      <AppenderRef ref="console"/>
+      <AppenderRef ref="file"/>
+    </Logger>
+    <Logger name="com.example.ss7clusterlab" level="INFO" additivity="false">
+      <AppenderRef ref="console"/>
+      <AppenderRef ref="file"/>
+    </Logger>
+    <Logger name="com.microjainslee.ra.jss7.cluster.SctpEndpointFailoverCoordinator" level="INFO" additivity="false">
+      <AppenderRef ref="console"/>
+      <AppenderRef ref="file"/>
+    </Logger>
+    <Logger name="com.microjainslee.ra.jss7.Ss7ResourceAdaptor" level="INFO" additivity="false">
+      <AppenderRef ref="console" level="INFO"/>
+      <AppenderRef ref="file"/>
+    </Logger>
+    <Logger name="com.microjainslee.ra.jss7.transport.Ss7Stack" level="INFO" additivity="false">
+      <AppenderRef ref="console"/>
+      <AppenderRef ref="file"/>
+    </Logger>
+    <Root level="INFO">
+      <AppenderRef ref="console" level="WARN"/>
+      <AppenderRef ref="file"/>
+    </Root>
+  </Loggers>
+</Configuration>

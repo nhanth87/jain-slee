@@ -134,7 +134,8 @@ class RaDialogLeaseFenceTest {
             assertThat(a.tryClaim("gmlc-5")).isTrue();
             long before = a.lookup("gmlc-5").leaseExpiresAtEpochMs();
             Thread.sleep(600);                                  // past half the TTL
-            assertThat(a.heartbeat()).isEqualTo(1);
+            assertThat(a.heartbeat()).isEqualTo(1);             // renewal issued, acked later
+            await(() -> a.lookup("gmlc-5").leaseExpiresAtEpochMs() > before, 10);
             assertThat(a.lookup("gmlc-5").leaseExpiresAtEpochMs()).isGreaterThan(before);
 
             // B's GC with A alive: nothing removed, nothing reassigned.

@@ -8,6 +8,59 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [1.2.4-SNAPSHOT] — 2026-12-07 — SS7 dialog state: released with the dialog, replicated write-behind
+
+Built on jSS7 9.2.13-j25 (`ss7.version`), which adds the `TcapDialogAdmission` hook.
+
+Active/active SS7 was limited to ~460 dialogs/s per GiB of heap: a dialog's state stayed
+for the 300 s idle timeout after the dialog had ended. Measured on the cluster lab
+(witness + 2 nodes + jSS7 MSC on one 4-core host, 1 GiB heap per node): 1000 TPS used
+1.2 cores per node; now 3000 TPS completes 100% at 0.9 core per node, 5000 TPS offered
+completes 93.9% with the rest refused, not timed out, and the recorded failover at
+5000 TPS completes 92.3% (was 0.04%). ADR 0007 §5.
+
+### Fixed
+
+- **`ra-jss7`: a dialog's session ends when the stack releases the dialog.** A dialog the
+  node closed itself (END sent through the MAP adapter — the normal end of a USSD or
+  MT-SMS dialog) kept its RA session, SLEE activity, SBB entity and virtual thread, its
+  lease and its owner/meta/snapshot cluster entries until the idle sweep. `Ss7TcapListener`
+  now reports `onDialogReleased` (and the MAP adapter its release, under the dialog's
+  app name) through the new `Ss7EventPublisher.dialogReleased`. A release notice that
+  arrives after the session ended no longer opens a second session.
+- **`ra-jss7`: the TCAP snapshot of an app-named dialog is removed with the dialog.** It is
+  stored under the OTID; the removal used the dialog's name and left it in the cache.
+
+### Added
+
+- **`jainslee-cluster`: `WriteBehindLane`** — replicates per-key state from one virtual
+  thread, behind the threads that change it. They only mark the key dirty; changes inside
+  the window coalesce into one write; a key that ends inside the window is never written
+  and never removed.
+- **`ra-jss7`: dialog state is replicated write-behind** (`setReplicationDelayMs`, default
+  100 ms, cluster mode). Lease, owner, meta and TCAP snapshot are written by the lane; the
+  TCAP export and the serialization leave the dialog's thread. A dialog shorter than the
+  window costs no cluster write. While the event queue is a quarter full, replication
+  waits. `RaDialogLeaseCaches.claimLocal` / `publish` hold a lease locally first.
+- **`ra-jss7`: overload control** (`setOverloadControl`, off by default). A new dialog
+  that arrives while the SLEE event queue is half full or more is refused by TCAP with
+  P-Abort "resource limitation" before it is created; dialogs in progress go on. Decided
+  per dialog through the new jSS7 hook `TCAPProvider.setDialogAdmission`
+  (`TcapDialogAdmission`, jSS7 9.2.13-j25).
+- **`jainslee-api`: `RaBootstrapPort.hasReceiver(eventType)` and `eventBacklog()`** (both
+  default methods). An RA can skip firing an event type no SBB's event mask accepts, and
+  read how full the event queue is. `ra-jss7` uses both: of the 7.4 events of a USSD
+  dialog, the 5.4 the SBB's mask dropped no longer cross the router's ring.
+
+### Changed
+
+- **Trade-off of the write-behind window:** a node that dies loses the dialogs younger
+  than the window (they were never replicated). The peer's retry opens a new dialog on a
+  survivor. `setReplicationDelayMs(0)` replicates every dialog as soon as the lane gets
+  to it.
+
+---
+
 ## [Unreleased] — ra-llm, ra-zalo
 
 ### Added

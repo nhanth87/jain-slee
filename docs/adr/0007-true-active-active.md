@@ -767,3 +767,98 @@ limiters, breakers, pools, timers all need re-review.
 **Non-goals for this ADR.** SIP/Diameter/gRPC protocol state machines (they
 follow the same fabric via D1–D3, but their per-protocol failover is separate
 work). CAMEL. OpenAPI. Prometheus.
+
+---
+
+## 5. Addendum 2026-12-07 — dialog state: released with the dialog, replicated write-behind
+
+**Context.** Active/active SS7 held ~500 TPS on the cluster lab (witness + ss7-1 + ss7-2 +
+jSS7 MSC on one 4-core host, 1 GiB heap per node). Three causes, measured:
+
+1. A dialog's state was not released when the dialog ended. It stayed until the RA idle
+   sweep (300 s): RA session, SLEE activity, SBB entity and its virtual thread, lease,
+   owner/meta/snapshot entries — 7.4 KB per dialog per node, so a 1 GiB heap was full at
+   ~460 dialogs/s sustained.
+2. Each dialog cost ~5.4 replicated writes (9.1 once every entry is also removed). They
+   were `*Async`, but the TCAP export, the interceptor chain and the serialization still
+   ran on the thread handling the dialog, and each write is an RPC to every member.
+3. A node that fell behind (cold JIT, or more offered than it serves) queued every BEGIN
+   and answered all of them late: 1000 TPS with a 20 s ramp completed 18%.
+
+### 5.1 Decisions
+
+- **The session ends when the stack releases the dialog.** `TCListener.onDialogReleased`
+  is the one signal every dialog end goes through (END sent or received, abort, timeout,
+  any protocol on top). `Ss7TcapListener` reports it; the MAP adapter reports its own
+  release under the dialog's app name (SMS, GMLC, USSD menu id), which the TCAP listener
+  cannot know. The idle sweep stays as a safety net only.
+- **Dialog state is replicated write-behind** (`WriteBehindLane`, one virtual thread per
+  RA). The dialog's thread marks the dialog dirty: one map update. The lane exports the
+  TCAP snapshot (under the dialog's lock), serializes and issues the writes for lease,
+  owner, meta and snapshot — lease first, so a survivor finds the lease before it finds
+  a snapshot to import. Changes inside the window (`replicationDelayMs`, default 100 ms)
+  coalesce into one write. A dialog that ends inside the window is never written and
+  never removed.
+- **What the window costs.** A node that dies loses the dialogs younger than the window:
+  they are not in the cluster. The project accepts that loss (decision of 2026-12-07): it
+  is what already happens to a dialog whose message was in flight when its node died.
+  The peer, or the application, retries and the new dialog lands on a survivor.
+  Dialogs that wait — a USSD menu for its subscriber, an MT-SMS for the MSC — are
+  replicated long before a takeover needs them. `replicationDelayMs = 0` replicates
+  every dialog as soon as the lane gets to it.
+- **Replication yields to the dialogs.** While the event queue is a quarter full the
+  lane writes nothing and tries again one window later. Without this the window is a
+  cliff: a stall makes dialogs outlive the window, so all of them get replicated, which
+  slows the node further (lab: one 1000 TPS run fell to 73% that way).
+- **Overload control** (`setOverloadControl`, opt-in). TCAP asks the RA for every
+  incoming TC-BEGIN, before it creates the dialog (jSS7 `TCAPProvider.setDialogAdmission`,
+  new). The RA refuses while the event queue is half full or more: P-Abort "resource
+  limitation", no dialog, no decoding. The decision is per dialog, so an overloaded node
+  admits what it serves and its queue stays at the threshold.
+  *Rejected:* driving TCAP's congestion level (`setUserPartCongestionLevel` with
+  `congControl_blockingIncomingTcapMessages`). TCAP re-reads that level once a second
+  and it is all-or-nothing in between: after a takeover at 5000 TPS the survivor
+  refused half the offered dialogs while it kept up with the half it took. That switch
+  also arms TCAP's heap-occupancy level, which reaches "refuse" on a healthy node under
+  a concurrent collector (the heap fills to ~90% between two cycles).
+- **Events nobody receives are not fired.** `RaBootstrapPort.hasReceiver(eventType)`
+  answers from the union of every event mask in use (it only grows; an accept-all mask
+  makes everything receivable). The RA still tracks the dialog from such an event.
+
+### 5.2 Measured (same lab, 90 s ramp, 60–70 s steady, no profiler)
+
+| Run | Completed | Cores per node | Witness | Host idle |
+|---|---|---|---|---|
+| before, 1000 TPS | 100% | 1.18 / 1.28 | 0.36 | 6% |
+| window 0 ms, 1000 TPS (9.1 writes per dialog) | 100% | 1.16 / 1.21 | 0.44 | 3% |
+| window 100 ms, 1000 TPS | 100% | 0.44 / 0.49 | 0.00 | 44% |
+| 2000 TPS | 100% (220,000) | 0.72 / 0.64 | 0.01 | 40% |
+| 3000 TPS | 100% (330,000) | 0.92 / 0.89 | 0.02 | 19% |
+| 5000 TPS | 93.9% (516,414 of 550,000; all 33,586 errors are refusals) | 1.22 / 1.15 | 0.20 | 4% |
+
+Failover at 5000 TPS, recorded (pcap of 4.5 M packets, none dropped, and video;
+`artifacts/20261207-084641`; the video is kept, the pcap and the logs were deleted
+afterwards): 784,912 of 850,000 dialogs completed, 92.34% (0.04% on
+2026-12-06). ss7-2 took the dead node's SCTP endpoint over 1.5 s after the SIGKILL and
+then served the load alone, mostly 4,600–5,350 TPS: 96% of the dialogs offered in the
+last 50 s. 40,000 of the 65,088 errors fell in the 50 s in which the rate first reached
+4,000–5,000 TPS on two nodes — the host (2 nodes, MSC and dumpcap on 4 cores) was out of
+CPU there.
+
+Live heap after a run is 60–85 MB whatever the dialog count (was 990 MB after 127,500
+dialogs). Moving the serialization to another thread does not by itself save CPU on a
+saturated host (window 0 costs what the old path cost); not replicating a dialog that
+ends inside the window does.
+
+### 5.3 Left open
+
+- In this lab a dialog lives a few milliseconds, so with the default window none is
+  replicated and the failover run exercises the SCTP endpoint takeover and new dialogs,
+  not the import of a dialog. That path is covered by the takeover tests and by a run
+  with `REPLICATION_DELAY_MS=0`.
+- Owner, meta and snapshot are three caches: a replicated dialog costs 4 writes and 4
+  removals. One record per dialog would halve that.
+- Nothing collects the owner/meta/snapshot entries of a dead node's dialogs that nobody
+  continues (leases are collected).
+- The container keeps a recovery snapshot of every removed entity for 5 minutes, up to
+  65,536 of them (~27 MB): bounded, but allocated per dialog.

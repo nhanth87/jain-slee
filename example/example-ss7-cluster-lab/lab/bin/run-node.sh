@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Start SS7 node 1 or 2 (micro-jainslee + ra-jss7, cluster member ss7-<n>).
+#   REPLICATION_DELAY_MS  write-behind window of the dialog state (default 100; 0 = every dialog)
+#   OVERLOAD_CONTROL      refuse new dialogs while the node is behind (default true)
 set -euo pipefail
 N="${1:?usage: run-node.sh 1|2}"
 LAB="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,6 +23,8 @@ exec "${JAVA}" -Xms1g -Xmx1g -XX:+UseZGC \
   -Dlab.node.id="ss7-${N}" \
   -Dlab.event.delivery="${EVENT_DELIVERY:-SYNC}" \
   -Dlab.cluster="${LAB_CLUSTER:-true}" \
+  -Dlab.replication.delay.ms="${REPLICATION_DELAY_MS:-100}" \
+  -Dlab.overload.control="${OVERLOAD_CONTROL:-true}" \
   -Dlab.cluster.hosts="${CLUSTER_HOSTS}" \
   -Djgroups.bind.address="${!HOST_VAR}" -Djgroups.tcp.port=$((7799 + N)) \
   -Dlab.ss7.config="${LAB}/run/configs/node-${N}.json" \

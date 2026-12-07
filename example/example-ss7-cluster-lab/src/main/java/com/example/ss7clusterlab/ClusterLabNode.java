@@ -104,6 +104,14 @@ public final class ClusterLabNode {
         Ss7ResourceAdaptor ra = new Ss7ResourceAdaptor();
         ra.setSs7Config(ss7Config);
         ra.setStandbyLinks(standby);
+        // Write-behind window of the dialog state. The default (100 ms) is longer than
+        // this lab's whole dialog, so a short dialog is never replicated; 0 replicates
+        // every dialog as soon as the lane gets to it.
+        ra.setReplicationDelayMs(Long.getLong("lab.replication.delay.ms",
+                Ss7ResourceAdaptor.DEFAULT_REPLICATION_DELAY_MS));
+        // Refuse new dialogs (TCAP abort, resource limitation) while the node is behind,
+        // instead of queueing them until the peer's timers fail them all.
+        ra.setOverloadControl(Boolean.parseBoolean(System.getProperty("lab.overload.control", "true")));
         if (clustered) {
             ra.setClusterManager(cluster);
         }
@@ -149,12 +157,12 @@ public final class ClusterLabNode {
             long meanWaitMicros = deliveredNow == 0 ? 0
                     : Math.round((latchSeconds - lastLatchSeconds[0]) * 1_000_000 / deliveredNow);
             STATS.info("[{}] tps={} begins/s={} completed={} failures={} members={} links={}"
-                            + " | sbb-events/s={} wait/event={}us send={}us ring={}/{} missing={} masked={} ring-full-waits={} by-type={} cache-writes={}",
+                            + " | sbb-events/s={} wait/event={}us send={}us ring={}/{} missing={} masked={} ring-full-waits={} refused={} by-type={} replication={} cache-writes={}",
                     nodeId, done - last[1], begins - last[0], done, stats.failures.get(),
                     members(cluster), linkSummary(ra.stack()),
                     deliveredNow, meanWaitMicros, meanSendMicros(stats, last), router.getRingLagSlots(), router.getRingCapacity(),
                     router.getMissingEntityCount(), router.getSkippedMaskCount(), router.getRingFullWaitCount(),
-                    stats.delivered, cacheWrites.snapshot());
+                    ra.refusedDialogs(), stats.delivered, replication(ra), cacheWrites.snapshot());
             last[0] = begins;
             last[1] = done;
             last[2] = delivered;
@@ -210,6 +218,14 @@ public final class ClusterLabNode {
     record StandbyFile(List<StandbyEntry> standby) { }
 
     record StandbyEntry(String as, Ss7Config.Link link) { }
+
+    /** The write-behind lane: dialogs written, removed, and ended before they were ever written. */
+    private static String replication(Ss7ResourceAdaptor ra) {
+        var lane = ra.replicationLane();
+        return lane == null ? "off"
+                : "{written=" + lane.writes() + ", removed=" + lane.removals() + ", never-written=" + lane.neverWritten()
+                        + ", coalesced=" + lane.coalesced() + ", backlog=" + lane.backlog() + "}";
+    }
 
     private static String required(String key) {
         String v = System.getProperty(key);

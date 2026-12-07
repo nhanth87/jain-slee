@@ -2646,7 +2646,11 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
         public String allocateNew(Class<?> sbbClass) {
             Class<? extends Sbb> typed = sbbClass.asSubclass(Sbb.class);
             String entityId = entityIdPrefix + sbbClass.getSimpleName() + "#" + entityIdAllocator.allocate();
-            acquireEntity(entityId, typed);
+            // An entity of one convergence (one dialog), never a root candidate: as one it
+            // was what the initial-event fallback found for an unmapped first event of
+            // ANOTHER activity, was attached there and handled that dialog's events too.
+            acquireEntity(entityId, typed, null,
+                    new ServiceID(entityId, "com.microjainslee", "1.0"), false);
             return entityId;
         }
 
@@ -2819,34 +2823,63 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
             // attach — the pre-wiring style), the mapping is satisfied;
             // creating a second entity here would double-deliver every event
             // and bypass the app's own factory collaborators.
-            for (SbbLocalObject attached : activityContext.getAttachedSbbs()) {
-                if (attached instanceof SimpleSbbLocalObject simple
-                        && !simple.isRemoved()
-                        && simple.getSbb() != null
-                        && type.isInstance(simple.getSbb())) {
-                    return true;
-                }
-            }
-            String entityId = resolveMappedEntityId(event, activityContext, type);
-            if (entityId == null) {
-                // IES dropped the event (non-initial, no matching entity).
+            if (hasAttachedOfType(activityContext, type)) {
                 return true;
             }
-            target = sbbs.get(entityId);
-            if (target == null) {
-                // This activity's own entity: never a root candidate for another one.
-                target = acquireEntity(entityId, type, null,
-                        new ServiceID(entityId, "com.microjainslee", "1.0"), false);
+            // One mapped entity per activity and type. The id may be a fresh one on every
+            // lookup (IES dispatcher bound, SBB without an IES method), so two producers
+            // firing the first events of one activity at the same time each found nothing
+            // attached and each attached an entity: every event of the activity was then
+            // handled twice (MappedSbbSingleDeliveryTest). Look again, create and attach
+            // under the activity's lock.
+            java.util.concurrent.locks.ReentrantLock creating = activityContext.mappedSbbLock();
+            creating.lock();
+            try {
+                if (hasAttachedOfType(activityContext, type)) {
+                    return true;
+                }
+                String entityId = resolveMappedEntityId(event, activityContext, type);
+                if (entityId == null) {
+                    // IES dropped the event (non-initial, no matching entity).
+                    return true;
+                }
+                target = sbbs.get(entityId);
+                if (target == null) {
+                    // This activity's own entity: never a root candidate for another one.
+                    target = acquireEntity(entityId, type, null,
+                            new ServiceID(entityId, "com.microjainslee", "1.0"), false);
+                }
+                // JSLEE 1.1 §8.5 — the SLEE created this root for an initial event; it lives
+                // exactly as long as something is attached to it.
+                target.markSleeManagedRoot(this::onRootAttachmentCountZero);
+                attachMapped(target, activityContext);
+            } finally {
+                creating.unlock();
             }
-            // JSLEE 1.1 §8.5 — the SLEE created this root for an initial event; it lives
-            // exactly as long as something is attached to it.
-            target.markSleeManagedRoot(this::onRootAttachmentCountZero);
+            return true;
         }
+        attachMapped(target, activityContext);
+        return true;
+    }
+
+    private static boolean hasAttachedOfType(InMemoryActivityContext activityContext,
+            Class<? extends Sbb> type) {
+        for (SbbLocalObject attached : activityContext.getAttachedSbbs()) {
+            if (attached instanceof SimpleSbbLocalObject simple
+                    && !simple.isRemoved()
+                    && simple.getSbb() != null
+                    && type.isInstance(simple.getSbb())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void attachMapped(SimpleSbbLocalObject target, InMemoryActivityContext activityContext) {
         if (target != null && !target.isRemoved()) {
             activityContext.attachImmediate(target);
             timerPort.getBridge().bindActivityContext(target, activityContext);
         }
-        return true;
     }
 
     /** Walk the event class hierarchy against {@link #eventToSbbMap}. */

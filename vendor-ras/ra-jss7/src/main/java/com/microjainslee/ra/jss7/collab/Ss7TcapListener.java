@@ -117,7 +117,18 @@ public final class Ss7TcapListener implements Ss7ProtocolAdapter, TCListener {
         fire(d, new Ss7Event.TcapNotice(dialogId(d), addr(ind.getRemoteAddress()), 0, networkId(d)));
     }
 
-    @Override public void onDialogReleased(Dialog d) { /* handled by MAP/CAP + sweeper */ }
+    /**
+     * The one signal every dialog end goes through (END sent or received, abort, timeout,
+     * whichever protocol runs on top). MAP and CAP publish their own release notice from
+     * the same callback, before this listener: the session ends behind it.
+     */
+    @Override
+    public void onDialogReleased(Dialog d) {
+        Ss7EventPublisher p = publisher;
+        if (p != null && d != null && d.getLocalDialogId() != null) {
+            p.dialogReleased(dialogId(d));
+        }
+    }
     @Override public void onInvokeTimeout(Invoke invoke) { /* no-op */ }
     @Override public void onDialogTimeout(Dialog d) { /* no-op */ }
 

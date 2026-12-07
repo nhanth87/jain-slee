@@ -36,6 +36,10 @@ import java.util.concurrent.ConcurrentMap;
  * order, and reconciled when the write completes (a first-owner race lost, or a
  * refresh refused because another node took the dialog over). The SS7 worker threads
  * never wait for replication.
+ *
+ * <p>With {@link #deferReplication} the tracker does not write to the cluster itself: it
+ * reports which dialog changed, and a write-behind lane calls {@link #replicate} and
+ * {@link #removeReplicated} from its own thread.
  */
 public final class Ss7DialogOwnershipTracker {
 
@@ -48,6 +52,8 @@ public final class Ss7DialogOwnershipTracker {
     private final Ss7DialogClusterCaches clusterCaches; // nullable
     private final ConcurrentMap<String, RaDialogOwner> localOwners = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, TcapDialogMeta> localMeta = new ConcurrentHashMap<>();
+    /** Set: cluster writes are left to a write-behind lane, told here which dialog changed. */
+    private volatile java.util.function.Consumer<String> changed;
 
     public Ss7DialogOwnershipTracker(
             String localNodeId,
@@ -81,6 +87,47 @@ public final class Ss7DialogOwnershipTracker {
     }
 
     /**
+     * Leave the cluster writes to a write-behind lane. From now on a change only updates
+     * the local maps and calls {@code onChange} with the dialog id; the lane replicates
+     * with {@link #replicate} and removes with {@link #removeReplicated}.
+     */
+    public void deferReplication(java.util.function.Consumer<String> onChange) {
+        this.changed = onChange;
+    }
+
+    /**
+     * Write-behind: replicate the dialog's owner (the first time) and its meta (when it
+     * changed since {@code written}).
+     *
+     * @param written the meta this method returned last time for the dialog, {@code null}
+     *                when nothing of it was replicated yet
+     * @return the meta now replicated; {@code written} unchanged when the dialog is no
+     *         longer tracked here
+     */
+    public TcapDialogMeta replicate(String dialogId, TcapDialogMeta written) {
+        RaDialogOwner owner = localOwners.get(dialogId);
+        TcapDialogMeta meta = localMeta.get(dialogId);
+        if (clusterCaches == null || owner == null || meta == null) {
+            return written;
+        }
+        if (written == null) {
+            clusterCaches.putOwnerIfAbsentAsync(owner)
+                    .whenComplete((existing, error) -> onOwnerFirstWrite(dialogId, owner, existing, error));
+        }
+        if (meta != written) {
+            clusterCaches.putMetaAsync(meta);
+        }
+        return meta;
+    }
+
+    /** Write-behind: the dialog closed after {@link #replicate} wrote its owner and meta. */
+    public void removeReplicated(String dialogId) {
+        if (clusterCaches != null) {
+            clusterCaches.removeOwnerAndMetaAsync(dialogId);
+        }
+    }
+
+    /**
      * Claim ownership on first sight of a dialog (inbound Begin or outbound create).
      *
      * <p>Idempotent: the RA opens an inbound dialog from its TC-BEGIN and again from the
@@ -105,7 +152,8 @@ public final class Ss7DialogOwnershipTracker {
             updateMeta(dialogId, already, trState, remoteOtid, remotePc, remoteSsn, correlationId, now);
             return;
         }
-        if (clusterCaches != null) {
+        java.util.function.Consumer<String> deferred = this.changed;
+        if (clusterCaches != null && deferred == null) {
             clusterCaches.putOwnerIfAbsentAsync(owner)
                     .whenComplete((existing, error) -> onOwnerFirstWrite(dialogId, owner, existing, error));
         }
@@ -114,9 +162,7 @@ public final class Ss7DialogOwnershipTracker {
                 trState == null ? "Active" : trState, owner.ownerNodeId(), raName,
                 owner.generation(), dialogId, correlationId, now);
         localMeta.put(dialogId, meta);
-        if (clusterCaches != null) {
-            clusterCaches.putMetaAsync(meta);
-        }
+        replicateMeta(dialogId, meta, deferred);
         LOG.debug("[ra-jss7] dialog opened id={} otid={} owner={}", dialogId, localOtid, localNodeId);
     }
 
@@ -175,7 +221,16 @@ public final class Ss7DialogOwnershipTracker {
             return;
         }
         localMeta.put(dialogId, meta);
-        if (clusterCaches != null) {
+        replicateMeta(dialogId, meta, this.changed);
+    }
+
+    private void replicateMeta(String dialogId, TcapDialogMeta meta, java.util.function.Consumer<String> deferred) {
+        if (clusterCaches == null) {
+            return;
+        }
+        if (deferred != null) {
+            deferred.accept(dialogId);
+        } else {
             clusterCaches.putMetaAsync(meta);
         }
     }
@@ -202,10 +257,15 @@ public final class Ss7DialogOwnershipTracker {
         }
         localOwners.remove(dialogId);
         localMeta.remove(dialogId);
-        if (clusterCaches != null) {
+        if (clusterCaches != null && changed == null) {
             clusterCaches.removeDialogAsync(dialogId);
         }
         LOG.debug("[ra-jss7] dialog closed id={}", dialogId);
+    }
+
+    /** This node holds an owner record for the dialog in its own table. */
+    public boolean tracksLocally(String dialogId) {
+        return dialogId != null && localOwners.containsKey(dialogId);
     }
 
     public Optional<RaDialogOwner> lookupOwner(String dialogId) {

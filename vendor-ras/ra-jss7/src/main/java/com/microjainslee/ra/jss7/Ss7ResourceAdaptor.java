@@ -106,6 +106,30 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     /** The values of {@link #dialogLeaseKeys}, as a set: O(1) liveness per lease. */
     private final java.util.Set<String> liveDialogLeaseKeys = ConcurrentHashMap.newKeySet();
     private final TcapFailoverMetrics failoverMetrics = new TcapFailoverMetrics();
+    /**
+     * Replicates dialog state (lease, owner, meta, TCAP snapshot) behind the threads that
+     * handle the dialogs; null when unclustered.
+     */
+    private volatile com.microjainslee.cluster.WriteBehindLane<Replicated> replication;
+    private volatile Ss7DialogClusterCaches dialogCaches;
+    /** Dialogs whose TCAP snapshot has to be exported at their next replication. */
+    private final java.util.Set<String> snapshotDue = ConcurrentHashMap.newKeySet();
+    private long replicationDelayMs = DEFAULT_REPLICATION_DELAY_MS;
+    private volatile boolean overloadControl;
+    private final OverloadGuard overloadGuard = new OverloadGuard();
+
+    /**
+     * Default write-behind window. A dialog shorter than this is never replicated: if
+     * its node dies the peer's retry opens a new dialog on a survivor, which is what
+     * happens to a message in flight anyway. Longer ones (a USSD menu waiting for the
+     * subscriber, an MT-SMS waiting for the MSC) are in the cluster well before a
+     * takeover needs them.
+     */
+    public static final long DEFAULT_REPLICATION_DELAY_MS = 100L;
+
+    /** What the write-behind lane has replicated for one dialog. */
+    record Replicated(com.microjainslee.cluster.TcapDialogMeta meta, long snapshotOtid, boolean ownerAndMeta) {
+    }
     /** Gate A — RA-only SBB checkpoint (SBBs must not call this). */
     private final RaCheckpointBridge checkpointBridge = new RaCheckpointBridge();
 
@@ -140,6 +164,34 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
         return p != null && p.transitEnabled();
     }
     public void setIdleTimeoutSeconds(int s) { this.idleTimeoutSeconds = s; }
+    /**
+     * How long a change of dialog state waits before it is replicated (cluster mode).
+     * {@code 0} replicates as soon as the write-behind lane gets to it. Call before
+     * {@link #raActive()}.
+     */
+    public void setReplicationDelayMs(long ms) {
+        if (ms < 0) {
+            throw new IllegalArgumentException("replicationDelayMs must be >= 0: " + ms);
+        }
+        this.replicationDelayMs = ms;
+    }
+    public long replicationDelayMs() { return replicationDelayMs; }
+    /**
+     * Overload control: a new dialog that arrives while the SLEE's event queue is half
+     * full or more is refused by TCAP (P-Abort, resource limitation) before it is
+     * created; dialogs in progress go on. Without it a node that falls behind — cold
+     * after a start, or offered more than it can serve — queues every BEGIN, answers all
+     * of them late and the peer's timers fail the lot. Off by default: it changes what
+     * an overloaded node answers. Call before {@link #raActive()}.
+     */
+    public void setOverloadControl(boolean enabled) { this.overloadControl = enabled; }
+    public boolean overloadControl() { return overloadControl; }
+    /** New dialogs refused by overload control since the RA started. */
+    public long refusedDialogs() { return overloadGuard.refused(); }
+    /** The admission decision TCAP gets for an incoming TC-BEGIN (package access: tests). */
+    boolean admitsNewDialog() { return overloadGuard.admit(); }
+    /** The write-behind lane's counters; null when unclustered. */
+    public com.microjainslee.cluster.WriteBehindLane<?> replicationLane() { return replication; }
     public Ss7Stack stack() { return stack; }
 
     /**
@@ -272,6 +324,7 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
 
             initOwnershipAndStickyBus();
             sweeper.start(idleTimeoutSeconds);
+            overloadGuard.start();
             LOG.info("jSS7 RA activated (adapters={}, idleTimeout={}s, fullConfig={}, clustered={})",
                     adapters.size(), idleTimeoutSeconds, ss7Config != null,
                     ownershipTracker != null && ownershipTracker.isClustered());
@@ -287,6 +340,7 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     public void raInactive() {
         if (!active.compareAndSet(true, false)) return;
         sweeper.stop();
+        overloadGuard.stop();
         detachAdapters();
         clearMissingDialogResolver();
         stopAndClearStack();
@@ -394,6 +448,25 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
             appCorrelations = null;
         }
         ownershipTracker = new Ss7DialogOwnershipTracker(nodeId, raName, opc, ssn, caches);
+        dialogCaches = caches;
+        if (caches != null) {
+            com.microjainslee.cluster.WriteBehindLane<Replicated> lane =
+                    new com.microjainslee.cluster.WriteBehindLane<>(raName + "-dialogs", replicationDelayMs,
+                            new com.microjainslee.cluster.WriteBehindLane.Writer<>() {
+                                @Override
+                                public Replicated write(String dialogId, Replicated written) {
+                                    return replicateDialog(dialogId, written);
+                                }
+
+                                @Override
+                                public void remove(String dialogId, Replicated written) {
+                                    removeReplicatedDialog(dialogId, written);
+                                }
+                            });
+            replication = lane;
+            ownershipTracker.deferReplication(lane::dirty);
+            LOG.info("[ra-jss7] dialog state replicated write-behind, window {} ms", replicationDelayMs);
+        }
         stickyRouter = new StickyRaCommandRouter(ownershipTracker);
         if (caches != null) {
             stickyBus = new IspnStickyCommandBus(nodeId, caches, this::sendOutboundLocal);
@@ -723,6 +796,12 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
                     return st != null ? st.mapProvider() : null;
                 }));
         failoverPort = wired;
+        wired.setImportListener((dialogId, otid) -> {
+            com.microjainslee.cluster.WriteBehindLane<Replicated> lane = replication;
+            if (lane != null) {
+                lane.adopt(dialogId, new Replicated(null, otid, true));
+            }
+        });
         // Pending-issues #3 — after a successful takeover the survivor
         // re-registers appCorrelationId → OTID so multi-step MAP flows keep
         // publishing on the app id.
@@ -741,6 +820,13 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     }
 
     private void teardownOwnership() {
+        com.microjainslee.cluster.WriteBehindLane<Replicated> lane = replication;
+        replication = null;
+        if (lane != null) {
+            lane.close();
+        }
+        snapshotDue.clear();
+        dialogCaches = null;
         com.microjainslee.cluster.RaDialogLeaseCaches dialogLeases = leases;
         leases = null;
         if (dialogLeases != null) {
@@ -842,16 +928,53 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
             return;
         }
         boolean created = !sessions.containsKey(dialogId);
+        if (created && isReleaseNotice(event)) {
+            // The session already ended (END or abort received). Opening a new one for
+            // the release notice left a session, an activity, a lease and three cluster
+            // entries behind until the idle sweep.
+            return;
+        }
         MutableSession s = sessions.computeIfAbsent(dialogId,
                 id -> new MutableSession(id, bootstrap.createActivityHandle(id)));
         s.touch();
         trackInbound(dialogId, event, created);
-        bootstrap.fireEvent(event, s.activityHandle, null);
-        LOG.debug("Fired {} on dialog={}", event.getClass().getSimpleName(), dialogId);
+        // An event type no SBB's mask accepts would cross the router's ring only to be
+        // dropped there: TC-BEGIN/CONTINUE/END and the MAP dialog notices of an SBB that
+        // handles MAP service messages are most of a dialog's events.
+        if (bootstrap.hasReceiver(event.getClass())) {
+            bootstrap.fireEvent(event, s.activityHandle, null);
+            LOG.debug("Fired {} on dialog={}", event.getClass().getSimpleName(), dialogId);
+        }
 
         if (event instanceof Ss7Event.TcapEnd || event instanceof Ss7Event.TcapAbort) {
             forceEndSession(dialogId, sessions.get(dialogId));
         }
+    }
+
+    /**
+     * The stack released the dialog: end its session now. Before this, a dialog this
+     * node closed itself (END sent through a protocol adapter, the usual end of a MAP
+     * dialog) kept its session, activity, SBB entity, lease and cluster entries until
+     * the idle sweep, {@link #idleTimeoutSeconds} later.
+     */
+    @Override
+    public void dialogReleased(String dialogId) {
+        if (dialogId == null || "?".equals(dialogId)) {
+            return;
+        }
+        MutableSession s = sessions.get(dialogId);
+        Ss7DialogOwnershipTracker tracker = ownershipTracker;
+        if (s == null && !dialogLeaseKeys.containsKey(dialogId)
+                && (tracker == null || !tracker.tracksLocally(dialogId))) {
+            return;
+        }
+        forceEndSession(dialogId, s);
+    }
+
+    private static boolean isReleaseNotice(SleeEvent event) {
+        return (event instanceof Ss7MapEvent.Dialog map && map.kind() == Ss7MapEvent.Kind.RELEASE)
+                || (event instanceof com.microjainslee.ra.jss7.event.Ss7CapEvent.Dialog cap
+                        && cap.kind() == com.microjainslee.ra.jss7.event.Ss7CapEvent.Kind.RELEASE);
     }
 
     /**
@@ -936,9 +1059,65 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
         }
         dialogLeaseKeys.put(dialogId, dialogLeaseKey(otid));
         liveDialogLeaseKeys.add(dialogLeaseKey(otid));
-        if (!dialogLeases.claimAsync(dialogLeaseKey(otid))) {
+        com.microjainslee.cluster.WriteBehindLane<Replicated> lane = replication;
+        boolean claimed = lane != null
+                ? dialogLeases.claimLocal(dialogLeaseKey(otid))
+                : dialogLeases.claimAsync(dialogLeaseKey(otid));
+        if (!claimed) {
             LOG.warn("[ra-jss7] dialog lease for {} (otid {}) not acquired — later sends will be fenced",
                     dialogId, otid);
+        } else if (lane != null) {
+            lane.dirty(dialogId);
+        }
+    }
+
+    /**
+     * Write-behind lane: replicate what changed of one dialog. Runs on the lane's thread,
+     * next to the threads handling the dialog — the TCAP export takes the dialog's lock.
+     * The lease goes first: a survivor has to find it before it finds a snapshot to import.
+     */
+    private Replicated replicateDialog(String dialogId, Replicated written) {
+        if (replicationDeferred()) {
+            // The node is behind on the dialogs themselves. Replicating now takes CPU
+            // from them and from the other members, which makes dialogs slower, which
+            // makes more of them outlive the write-behind window and need replicating.
+            com.microjainslee.cluster.WriteBehindLane<Replicated> lane = replication;
+            if (lane != null) {
+                lane.dirty(dialogId);         // try again one window later
+            }
+            return written;
+        }
+        com.microjainslee.cluster.RaDialogLeaseCaches dialogLeases = leases;
+        String leaseKey = dialogLeaseKeys.get(dialogId);
+        if (dialogLeases != null && leaseKey != null) {
+            dialogLeases.publish(leaseKey);
+        }
+        Ss7DialogOwnershipTracker tracker = ownershipTracker;
+        com.microjainslee.cluster.TcapDialogMeta meta = written == null ? null : written.meta();
+        boolean ownerAndMeta = written != null && written.ownerAndMeta();
+        if (tracker != null) {
+            meta = tracker.replicate(dialogId, meta);
+            ownerAndMeta |= meta != null;
+        }
+        long snapshotOtid = written == null ? 0L : written.snapshotOtid();
+        if (snapshotDue.remove(dialogId)) {
+            long exported = storeSnapshot(dialogId);
+            if (exported > 0) {
+                snapshotOtid = exported;
+            }
+        }
+        return !ownerAndMeta && snapshotOtid == 0L ? null : new Replicated(meta, snapshotOtid, ownerAndMeta);
+    }
+
+    /** Write-behind lane: the dialog ended after {@code written} reached the cluster. */
+    private void removeReplicatedDialog(String dialogId, Replicated written) {
+        Ss7DialogOwnershipTracker tracker = ownershipTracker;
+        if (written.ownerAndMeta() && tracker != null) {
+            tracker.removeReplicated(dialogId);
+        }
+        Ss7DialogClusterCaches caches = dialogCaches;
+        if (written.snapshotOtid() > 0 && caches != null) {
+            caches.removeSnapshotAsync(String.valueOf(written.snapshotOtid()));
         }
     }
 
@@ -969,22 +1148,34 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     }
 
     private void exportSnapshotBestEffort(String dialogId) {
+        com.microjainslee.cluster.WriteBehindLane<Replicated> lane = replication;
+        if (lane != null && dialogId != null) {
+            snapshotDue.add(dialogId);
+            lane.dirty(dialogId);
+            return;
+        }
+        storeSnapshot(dialogId);
+    }
+
+    /** @return the OTID the snapshot was stored under, {@code 0} when nothing was stored */
+    private long storeSnapshot(String dialogId) {
         TcapDialogFailoverPort port = failoverPort;
         if (port == null || dialogId == null) {
-            return;
+            return 0L;
         }
         long otid = otidOf(dialogId);          // ADR 0007 M: app-named dialogs too
         if (otid <= 0) {
-            return;
+            return 0L;
         }
         try {
             // Pending-issues #3 — carry the app correlation id when the dialog
             // is app-named (gmlc-uuid, USSD menu id); null for plain-OTID
             // inbound dialogs (single-op flows unchanged).
             String appCorr = Long.toString(otid).equals(dialogId) ? null : dialogId;
-            port.exportAndStore(otid, appCorr);
+            return port.exportAndStore(otid, appCorr).isPresent() ? otid : 0L;
         } catch (RuntimeException e) {
             LOG.debug("[ra-jss7] exportAndStore({}) failed: {}", otid, e.toString());
+            return 0L;
         }
     }
 
@@ -1218,6 +1409,11 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
             if (tracker != null) {
                 tracker.onDialogClosed(did);
             }
+            snapshotDue.remove(did);
+            com.microjainslee.cluster.WriteBehindLane<Replicated> lane = replication;
+            if (lane != null) {
+                lane.closed(did);
+            }
             com.microjainslee.cluster.RaDialogLeaseCaches dialogLeases = leases;
             String otidKey = dialogLeaseKeys.remove(did);
             if (otidKey != null) {
@@ -1284,6 +1480,81 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     }
 
     @Override public void close() { raInactive(); }
+
+    /** The event queue is filling up: dialog state is not replicated until it drains. */
+    private boolean replicationDeferred() {
+        RaBootstrapPort bp = bootstrap;
+        return bp != null && bp.eventBacklog() >= REPLICATION_DEFER_BACKLOG;
+    }
+
+    /** Event-queue fill at which replication waits. */
+    static final double REPLICATION_DEFER_BACKLOG = 0.25;
+    /** Event-queue fill at which a new dialog is refused. */
+    static final double SHED_BACKLOG = 0.50;
+
+    /**
+     * Overload control ({@link #setOverloadControl}): TCAP asks {@link #admit} for every
+     * incoming TC-BEGIN, before it creates the dialog. Decided per dialog from the event
+     * queue's fill, so under overload the node admits what it serves and the queue stays
+     * at the threshold: no on/off cycle that refuses everything for a second at a time
+     * (the first version drove TCAP's congestion level, which TCAP re-reads once a
+     * second: after a takeover at 5000 TPS it refused half the offered dialogs while
+     * the node kept up with the half it took).
+     */
+    private final class OverloadGuard implements org.restcomm.protocols.ss7.tcap.api.TcapDialogAdmission {
+        private final java.util.concurrent.atomic.LongAdder refused = new java.util.concurrent.atomic.LongAdder();
+        private volatile long lastReportNanos;
+        private volatile long lastReported;
+
+        void start() {
+            Ss7Stack s = stack;
+            if (!overloadControl || s == null || s.tcapProvider() == null) {
+                return;
+            }
+            s.tcapProvider().setDialogAdmission(this);
+            LOG.info("[ra-jss7] overload control on: a new dialog is refused while the event queue is {}% full or more",
+                    Math.round(SHED_BACKLOG * 100));
+        }
+
+        @Override
+        public boolean admit() {
+            RaBootstrapPort bp = bootstrap;
+            if (bp == null) {
+                return true;
+            }
+            double backlog = bp.eventBacklog();
+            if (backlog < SHED_BACKLOG) {
+                return true;
+            }
+            refused.increment();
+            report(backlog);
+            return false;
+        }
+
+        /** One line a second at most while refusing. */
+        private void report(double backlog) {
+            long now = System.nanoTime();
+            if (now - lastReportNanos < 1_000_000_000L) {
+                return;
+            }
+            lastReportNanos = now;
+            long total = refused.sum();
+            LOG.warn("[ra-jss7] overload control: {} new dialogs refused in the last second (event queue {}% full)",
+                    total - lastReported, Math.round(backlog * 100));
+            lastReported = total;
+        }
+
+        long refused() {
+            return refused.sum();
+        }
+
+        void stop() {
+            Ss7Stack s = stack;
+            if (s != null && s.tcapProvider() != null && s.tcapProvider().getDialogAdmission() == this) {
+                s.tcapProvider().setDialogAdmission(null);
+            }
+        }
+    }
 
     // ── idle sweeper (Java 21+ virtual-thread scheduler) ──────
     private final class IdleSweeper {

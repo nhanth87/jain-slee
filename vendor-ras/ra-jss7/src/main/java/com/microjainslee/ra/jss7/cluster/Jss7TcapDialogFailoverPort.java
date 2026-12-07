@@ -61,6 +61,16 @@ public final class Jss7TcapDialogFailoverPort
      * unclustered / legacy: import unconditionally.
      */
     private volatile java.util.function.LongPredicate takeoverGuard;
+    /**
+     * Told {@code (dialogId, otid)} when a dialog of another node is taken over here: its
+     * owner, meta and snapshot are in the cluster already, and now ours to remove when
+     * the dialog ends. {@code null} = nobody tracks that.
+     */
+    private volatile java.util.function.BiConsumer<String, Long> importListener;
+
+    public void setImportListener(java.util.function.BiConsumer<String, Long> listener) {
+        this.importListener = listener;
+    }
 
     /**
      * Install the app-correlation registrar (writes into
@@ -366,6 +376,10 @@ public final class Jss7TcapDialogFailoverPort
             }
         }
         tracker.onDialogOpened(dialogId, localOtid, null, 0, 0, "Active", null);
+        java.util.function.BiConsumer<String, Long> listener = this.importListener;
+        if (listener != null) {
+            listener.accept(dialogId, localOtid);
+        }
     }
 
     static TcapDialogSnapshotPayload toPayload(String dialogKey, TcapDialogSnapshot snap) {

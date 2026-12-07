@@ -18,4 +18,6 @@ mkdir -p "${DIST}/lib" "${DIST}/logs"
 cp target/example-ss7-cluster-lab.jar "${DIST}/ss7-cluster-lab.jar"
 cp target/lib/*.jar "${DIST}/lib/"
 cp -r lab/bin lab/configs "${DIST}/"
+# The repo does not track file modes (core.fileMode=false): a fresh checkout has no exec bits.
+chmod +x "${DIST}"/bin/*.sh "${DIST}"/bin/*.py
 echo "dist ready: ${DIST} ($(ls "${DIST}/lib" | wc -l) jars)"

@@ -13,6 +13,7 @@ package com.microjainslee.cluster;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -107,6 +108,8 @@ public final class RaDialogLeaseCaches {
     private volatile java.util.function.Predicate<String> localLiveness;
     /** Leases this incarnation holds, as last acknowledged (or optimistically claimed). */
     private final ConcurrentHashMap<String, RaDialogLease> held = new ConcurrentHashMap<>();
+    /** Leases held locally whose replication was left to {@link #publish} (write-behind). */
+    private final java.util.Set<String> unpublished = ConcurrentHashMap.newKeySet();
     private final OrderedAsyncWrites writes = new OrderedAsyncWrites();
 
     private RaDialogLeaseCaches(ClusterManager clusterManager, String raName, String localNodeId,
@@ -236,6 +239,22 @@ public final class RaDialogLeaseCaches {
      * @return {@code false} only when this node is already on the minority side
      */
     public boolean claimAsync(String activityId) {
+        if (!claimLocal(activityId)) {
+            return false;
+        }
+        publish(activityId);
+        return true;
+    }
+
+    /**
+     * {@link #claimAsync} without the replication: the lease is ours locally (the
+     * transmit fence reads the local table) and reaches the cluster when
+     * {@link #publish} is called, from a write-behind lane. A dialog that ends before
+     * then is {@link #release released} without a single cluster write.
+     *
+     * @return {@code false} only when this node is already on the minority side
+     */
+    public boolean claimLocal(String activityId) {
         if (!available()) {
             claimsRefused.incrementAndGet();
             LOG.warn("[{}] claim of {} refused: lease cache unavailable (partition minority?)", raName, activityId);
@@ -247,12 +266,27 @@ public final class RaDialogLeaseCaches {
         // first event of its session). A second claim used to replace the local lease
         // with a new object while the cache kept the first one, so the next renewal's
         // CAS failed and revoked a lease that was ours ("renewal refused").
-        if (held.putIfAbsent(activityId, mine) != null) {
-            return true;
+        if (held.putIfAbsent(activityId, mine) == null) {
+            unpublished.add(activityId);
         }
-        writes.submit(activityId, () -> cache.putIfAbsentAsync(activityId, mine))
-                .whenComplete((prior, error) -> onClaimAcked(activityId, mine, prior, error));
         return true;
+    }
+
+    /** Replicate a lease claimed with {@link #claimLocal}. A no-op once done, or once released. */
+    public void publish(String activityId) {
+        if (!unpublished.remove(activityId)) {
+            return;
+        }
+        RaDialogLease mine = held.get(activityId);
+        if (mine == null) {
+            return;
+        }
+        // Decided when the write starts, in the lease's order: a release that came first
+        // has already taken the lease out of the local table, and nothing is written.
+        writes.submit(activityId, () -> held.get(activityId) == mine
+                        ? cache.putIfAbsentAsync(activityId, mine)
+                        : CompletableFuture.<RaDialogLease>completedFuture(null))
+                .whenComplete((prior, error) -> onClaimAcked(activityId, mine, prior, error));
     }
 
     private void onClaimAcked(String activityId, RaDialogLease mine, RaDialogLease prior, Throwable error) {
@@ -281,6 +315,7 @@ public final class RaDialogLeaseCaches {
 
     private void revoke(String activityId, RaDialogLease mine, String why) {
         if (held.remove(activityId, mine)) {
+            unpublished.remove(activityId);
             claimsRefused.incrementAndGet();
             LOG.warn("[{}] lease {} revoked: {}", raName, activityId, why);
         }
@@ -446,6 +481,9 @@ public final class RaDialogLeaseCaches {
     public void release(String activityId) {
         RaDialogLease mine = held.remove(activityId);
         if (mine != null) {
+            if (unpublished.remove(activityId)) {
+                return;                       // never replicated: nothing to remove
+            }
             // Conditional on our latest acked value: never removes a lease another
             // node took over meanwhile. Ordered after this lease's claim and renewals.
             writes.submit(activityId, () -> cache.removeAsync(activityId, mine))
@@ -497,8 +535,16 @@ public final class RaDialogLeaseCaches {
             if (alive != null && !alive.test(id)) {
                 if (held.remove(id, lease)) {
                     staleReleased.incrementAndGet();
-                    writes.submit(id, () -> cache.removeAsync(id, lease));
+                    if (!unpublished.remove(id)) {
+                        writes.submit(id, () -> cache.removeAsync(id, lease));
+                    }
                 }
+                continue;
+            }
+            if (unpublished.contains(id)) {
+                // Half a TTL old and its write-behind lane has not replicated it: a
+                // renewal would find nothing to replace. Replicate it now.
+                publish(id);
                 continue;
             }
             RaDialogLease next = lease.renewed(now, leaseTtlMs);

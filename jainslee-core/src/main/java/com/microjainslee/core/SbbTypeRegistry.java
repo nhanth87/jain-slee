@@ -24,6 +24,8 @@ public final class SbbTypeRegistry {
             new ConcurrentHashMap<Class<? extends Sbb>, SbbTypePool>();
     private final SbbLifecycleManager lifecycleManager;
     private final int defaultMaxActive;
+    /** Told the default event mask of every type registered (the container's event interest). */
+    private volatile java.util.function.Consumer<EventMask> maskObserver;
 
     public SbbTypeRegistry(SbbLifecycleManager lifecycleManager, int defaultMaxActive) {
         this.lifecycleManager = lifecycleManager;
@@ -35,6 +37,15 @@ public final class SbbTypeRegistry {
             throw new IllegalArgumentException("type and config are required");
         }
         pools.put(type, new SbbTypePool(config, lifecycleManager));
+        java.util.function.Consumer<EventMask> observer = maskObserver;
+        if (observer != null) {
+            observer.accept(config.getDefaultEventMask());
+        }
+    }
+
+    /** Report the default event mask of every type registered from now on. */
+    void observeMasks(java.util.function.Consumer<EventMask> observer) {
+        this.maskObserver = observer;
     }
 
     public void register(Class<? extends Sbb> type, Supplier<Sbb> factory) {

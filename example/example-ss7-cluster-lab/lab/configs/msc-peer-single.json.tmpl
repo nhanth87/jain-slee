@@ -12,11 +12,13 @@
       {
         "name": "toNode1",
         "local": "${MSC_HOST}:9101",
-        "peer": "${NODE1_HOST}:8011"
+        "peer": "${NODE1_HOST}:8011",
+        "heartbeat": ${M3UA_HEARTBEAT}
       }
     ]
   },
   "m3ua": {
+    "heartbeatTime": ${M3UA_HEARTBEAT_MS},
     "deliveryThreads": 32,
     "as": [
       {

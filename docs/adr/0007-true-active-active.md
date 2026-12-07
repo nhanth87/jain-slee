@@ -862,3 +862,37 @@ ends inside the window does.
   continues (leases are collected).
 - The container keeps a recovery snapshot of every removed entity for 5 minutes, up to
   65,536 of them (~27 MB): bounded, but allocated per dialog.
+
+### 5.4 A node that is up but unreachable (2026-12-07)
+
+Both nodes run; the SCTP path between the MSC and ss7-1 is dropped in both directions
+(packet filter on the lab host) for 60–90 s at 1000 TPS, then restored. The cluster does
+not move anything here: ss7-1 is alive and keeps its endpoint. What moves the traffic is
+the peer's M3UA AS, once it learns that the ASP towards ss7-1 is gone.
+
+| Links | Completed | ss7-2 carries the whole load | ss7-1 reports its link |
+|---|---|---|---|
+| no M3UA heartbeat (jSS7 default) | 64.7% of 175,000 | never within the 120 s observed | UP throughout |
+| heartbeat, `heartbeatTime` 1000 on jSS7 9.2.13 | 86.8% of 155,000 | 36 s after the block | down after 30 s |
+| heartbeat, `heartbeatTime` 1000 on jSS7 9.2.14 | 98.9% of 155,000 | 3.7 s after the block | down after 3 s |
+
+- Without heartbeat only the kernel's SCTP retransmission limit ends the association:
+  with Linux defaults (`rto_max` 60 s, `association_max_retrans` 10) that is minutes.
+  Half of the offered dialogs are lost for as long as the path is down, and the node
+  reports a link it cannot use as UP.
+- jSS7 up to 9.2.13 ignored `m3ua.heartbeatTime` (ss7-config read it and never applied
+  it): 10 s whatever the JSON said, so three missed BEATs took 30 s. Fixed in 9.2.14.
+- With heartbeat the loss is the dialogs sent to the dead link during the detection time
+  (3 × `heartbeatTime`). Enable it on every link (`"heartbeat": true`); the lab has
+  `M3UA_HEARTBEAT` / `M3UA_HEARTBEAT_MS`.
+
+Left open:
+
+- After the path is restored ss7-1 gets traffic again on its own, but late and not
+  predictably: after 5 s in one run, after 85 s in two, and not within the 40 s and 110 s
+  the two other runs were watched. The client side closes the dead association gracefully and
+  connects again from the same local port; the new association can only form once the
+  kernel has given up the old one. Not analysed further (no packet capture of it yet).
+  Candidates: abort the association when the heartbeat fails, or lower `net.sctp.rto_max`.
+- A real STP decides by its own SCTP and M3UA timers when to stop using a link; ours only
+  controls our side. The case "process frozen, kernel still acknowledges" was not run.

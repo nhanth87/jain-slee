@@ -31,6 +31,9 @@ public final class InMemoryActivityContext implements ActivityContextInterface, 
     private final String name;
     private final CopyOnWriteArrayList<SbbLocalObject> attachedSbbs =
             new CopyOnWriteArrayList<SbbLocalObject>();
+    /** Held while the container creates and attaches this activity's mapped SBB entity. */
+    private final java.util.concurrent.locks.ReentrantLock mappedSbbLock =
+            new java.util.concurrent.locks.ReentrantLock();
     private final ReentrantLock transactionLock = new ReentrantLock();
     private final ConcurrentHashMap<String, ReentrantLock> eventTypeLocks =
             new ConcurrentHashMap<String, ReentrantLock>();
@@ -140,6 +143,14 @@ public final class InMemoryActivityContext implements ActivityContextInterface, 
         if (attachedSbbs.remove(sbbLocalObject) && sbbLocalObject instanceof SimpleSbbLocalObject simple) {
             simple.attachedTo(this, false);
         }
+    }
+
+    /**
+     * Serialises "is an SBB of this type attached? no: create one and attach it" for this
+     * activity, so producers routing its first events at the same time attach one entity.
+     */
+    java.util.concurrent.locks.ReentrantLock mappedSbbLock() {
+        return mappedSbbLock;
     }
 
     public List<SbbLocalObject> getAttachedSbbs() {

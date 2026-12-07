@@ -121,7 +121,7 @@ public class EventInterestTest {
 
     /** The bootstrap port answers from the container; an SBB deployed without a mask receives everything. */
     @Test(timeout = 30_000)
-    public void theBootstrapPortAnswersForTheContainer() {
+    public void theBootstrapPortAnswersForTheContainer() throws InterruptedException {
         container = new MicroSleeContainer(MicroSleeConfiguration.builder().build());
         container.start();
         CapturingRa ra = new CapturingRa();
@@ -130,6 +130,11 @@ public class EventInterestTest {
 
         assertTrue(container.hasReceiverFor(Noise.class));
         assertTrue(ra.bootstrap.hasReceiver(Noise.class));
+        // The backlog counts work on the SBB threads too: let the entity's activation finish.
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        while (ra.bootstrap.eventBacklog() != 0.0 && System.nanoTime() < deadline) {
+            Thread.sleep(5);
+        }
         assertEquals("an idle container has no backlog", 0.0, ra.bootstrap.eventBacklog(), 0.0);
     }
 

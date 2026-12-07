@@ -3873,7 +3873,18 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
         public double eventBacklog() {
             EventRouter router = container.eventRouter;
             int capacity = router.getRingCapacity();
-            return capacity <= 0 ? 0.0 : router.getRingLagSlots() / (double) capacity;
+            if (capacity <= 0) {
+                return 0.0;
+            }
+            // Events waiting in the router's ring plus work the SBB threads accepted and have
+            // not finished. The ring alone only fills in SYNC delivery, where the router waits
+            // for each SBB. In ASYNC_COMMIT it hands the event over and is done with it: the
+            // ring stayed empty while a gateway at twice its capacity piled deliveries up
+            // behind its SBB threads until the heap was full, and overload control, reading
+            // 0% here, refused nothing.
+            VirtualThreadSbbEntityPool pool = container.sbbEntityPool;
+            long waiting = router.getRingLagSlots() + (pool == null ? 0L : pool.pendingTasks());
+            return Math.min(1.0, waiting / (double) capacity);
         }
     }
 

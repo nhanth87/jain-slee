@@ -10,7 +10,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [1.2.4-SNAPSHOT] — 2026-12-07 — SS7 dialog state: released with the dialog, replicated write-behind
 
-Built on jSS7 9.2.13-j25 (`ss7.version`), which adds the `TcapDialogAdmission` hook.
+Built on jSS7 9.2.14-j25 (`ss7.version`): 9.2.13 adds the `TcapDialogAdmission` hook, 9.2.14
+applies `m3ua.heartbeatTime` (it was read from the JSON and ignored: 10 s whatever it said).
 
 Active/active SS7 was limited to ~460 dialogs/s per GiB of heap: a dialog's state stayed
 for the 300 s idle timeout after the dialog had ended. Measured on the cluster lab
@@ -30,6 +31,20 @@ completes 93.9% with the rest refused, not timed out, and the recorded failover 
   arrives after the session ended no longer opens a second session.
 - **`ra-jss7`: the TCAP snapshot of an app-named dialog is removed with the dialog.** It is
   stored under the OTID; the removal used the dialog's name and left it in the cache.
+- **`jainslee-core`: one dialog's SBB entity no longer handles another dialog's events.**
+  With an IES dispatcher bound (`createIesDispatcher`), the per-activity entity that
+  `mapEventToSbb` creates was registered as a root candidate. An event type nobody mapped
+  that arrived first on a new activity (ra-jss7 reports the raw TC-BEGIN from the TCAP
+  thread, the MAP dialog from another one) then got "the first SBB that accepts it" as its
+  root: the entity of some other live dialog. That entity received every later event of
+  the activity. Seen on the USSD gateway as one MO request handled twice (two AS calls, the
+  second reply refused: 3% of the dialogs at 500 TPS on 1.2.4, 9.5% on 1.2.2), or handled
+  only by the foreign entity. Such entities are no root candidates any more.
+- **`jainslee-core`: two threads firing the first events of one activity attach one mapped
+  SBB entity.** With an IES dispatcher bound and no IES method on the SBB every lookup
+  allocated a new entity id, so the single flight per id did not help: both threads attached
+  an entity and each event was delivered to both. The lookup, creation and attach now run
+  under a lock of the activity (`MappedSbbSingleDeliveryTest`).
 
 ### Added
 
@@ -51,6 +66,9 @@ completes 93.9% with the rest refused, not timed out, and the recorded failover 
   default methods). An RA can skip firing an event type no SBB's event mask accepts, and
   read how full the event queue is. `ra-jss7` uses both: of the 7.4 events of a USSD
   dialog, the 5.4 the SBB's mask dropped no longer cross the router's ring.
+
+- **`example-ss7-cluster-lab`: M3UA heartbeat is configurable** (`M3UA_HEARTBEAT`,
+  `M3UA_HEARTBEAT_MS`; off by default as in jSS7) on every link of the nodes and of the MSC.
 
 ### Changed
 

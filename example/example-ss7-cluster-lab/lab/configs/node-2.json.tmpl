@@ -13,11 +13,13 @@
         "name": "linkB",
         "type": "server",
         "local": "${NODE2_HOST}:8012",
-        "peer": "${MSC_HOST}:9102"
+        "peer": "${MSC_HOST}:9102",
+        "heartbeat": ${M3UA_HEARTBEAT}
       }
     ]
   },
   "m3ua": {
+    "heartbeatTime": ${M3UA_HEARTBEAT_MS},
     "deliveryThreads": 16,
     "as": [
       {

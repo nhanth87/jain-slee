@@ -20,7 +20,7 @@
     </description>
 
     <properties>
-        <ss7.version>9.2.13-j25</ss7.version>
+        <ss7.version>9.2.14-j25</ss7.version>
         <!-- local SCTP (ethiopia-working-dir/sctp) — must match jSS7 coral-valley / ss7-config -->
         <sctp.version>2.27.35</sctp.version>
         <ss7.netty.version>4.2.11.Final</ss7.netty.version>

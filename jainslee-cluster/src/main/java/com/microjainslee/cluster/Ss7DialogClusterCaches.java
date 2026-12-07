@@ -152,6 +152,26 @@ public final class Ss7DialogClusterCaches {
                 .thenApply(v -> null));
     }
 
+    /** Drop a dialog's owner, meta and remote index (not its snapshot), in that dialog's order. */
+    public CompletableFuture<Void> removeOwnerAndMetaAsync(String dialogKey) {
+        Objects.requireNonNull(dialogKey, "dialogKey");
+        return writes.submit(dialogKey, () -> {
+            CompletableFuture<?> owner = ownerCache.removeAsync(dialogKey);
+            CompletableFuture<?> meta = metaCache.removeAsync(dialogKey)
+                    .thenCompose(previous -> previous != null && previous.remoteOtid() != null
+                            ? byRemoteCache.removeAsync(previous.remoteIndexKey())
+                            : CompletableFuture.completedFuture(null));
+            return CompletableFuture.allOf(owner, meta);
+        });
+    }
+
+    /** Drop a dialog's TCAP snapshot (keyed by its local OTID), in that key's order. */
+    public CompletableFuture<Void> removeSnapshotAsync(String snapshotKey) {
+        Objects.requireNonNull(snapshotKey, "snapshotKey");
+        return writes.submit(snapshotKey,
+                () -> snapshotCache.removeAsync(snapshotKey).thenApply(v -> null));
+    }
+
     /** Dialog keys with a write still replicating — tests and diagnostics. */
     public int writesInFlight() {
         return writes.inFlightKeys();

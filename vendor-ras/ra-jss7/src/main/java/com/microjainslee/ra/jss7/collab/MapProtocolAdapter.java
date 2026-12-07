@@ -173,6 +173,11 @@ public final class MapProtocolAdapter implements Ss7ProtocolAdapter, org.restcom
         if (publisher == null) return;
         String did = did(d);
         publisher.publish(did, new Ss7MapEvent.Dialog(did, kind, detail));
+        if (kind == Ss7MapEvent.Kind.RELEASE) {
+            // An app-named dialog (SMS, GMLC, USSD menu id) is only known by that name
+            // here: the TCAP listener reports the release under the OTID.
+            publisher.dialogReleased(did);
+        }
         if (kind == Ss7MapEvent.Kind.RELEASE || kind == Ss7MapEvent.Kind.CLOSE
                 || kind == Ss7MapEvent.Kind.TIMEOUT || kind == Ss7MapEvent.Kind.USER_ABORT
                 || kind == Ss7MapEvent.Kind.PROVIDER_ABORT

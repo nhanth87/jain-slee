@@ -66,4 +66,28 @@ public interface RaBootstrapPort {
      */
     default void endActivity(ActivityHandle handle) {
     }
+
+    /**
+     * Whether any SBB can receive events of this type. When it returns {@code false}
+     * the RA may skip {@link #fireEvent} for the type: the event would cross the router
+     * only to be dropped by every event mask. An answer of {@code false} can turn
+     * {@code true} later (an SBB type is deployed, a mask changes); it never turns back.
+     *
+     * <p>Default {@code true}: a bootstrap that does not know fires everything.
+     */
+    default boolean hasReceiver(Class<? extends SleeEvent> eventType) {
+        return true;
+    }
+
+    /**
+     * How full the SLEE's event queue is, {@code 0.0} (empty) to {@code 1.0} (full).
+     * An RA whose protocol can refuse new work (a TCAP abort with "resource
+     * limitation", SIP 503, Diameter TOO_BUSY) reads it to shed load before the SLEE
+     * falls behind on the work it already accepted.
+     *
+     * <p>Default {@code 0.0}: a bootstrap that does not know never reports a backlog.
+     */
+    default double eventBacklog() {
+        return 0.0;
+    }
 }

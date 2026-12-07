@@ -59,6 +59,7 @@ public final class SbbEntityState {
      * when the SBB did not declare a filter.
      */
     private volatile EventMask eventMask = EventMask.ACCEPT_ALL;
+    private volatile java.util.function.Consumer<EventMask> maskObserver;
 
     public Map<String, Object> getCmpFields() {
         return cmpFields;
@@ -130,6 +131,15 @@ public final class SbbEntityState {
      */
     public void setEventMask(EventMask mask) {
         this.eventMask = mask != null ? mask : EventMask.ACCEPT_ALL;
+        java.util.function.Consumer<EventMask> observer = maskObserver;
+        if (observer != null) {
+            observer.accept(this.eventMask);
+        }
+    }
+
+    /** Report this entity's mask every time it is set (the container's event interest). */
+    void observeMask(java.util.function.Consumer<EventMask> observer) {
+        this.maskObserver = observer;
     }
 
     /**

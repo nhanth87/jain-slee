@@ -120,6 +120,8 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
             new ConcurrentHashMap<String, SimpleSbbLocalObject>();
     /** Entities being created, by id: see {@link #acquireEntity(String, Class, EventMask, ServiceID, boolean)}. */
     private final ConcurrentHashMap<String, EntityCreation> entityCreations = new ConcurrentHashMap<>();
+    /** Event types some SBB can receive — what {@link #hasReceiverFor} answers from. */
+    private final EventInterest eventInterest = new EventInterest();
     /**
      * GOAL 2 — deterministic root-SBB fallback. {@link #sbbs} is a
      * ConcurrentHashMap whose iteration order is undefined, so the legacy
@@ -254,6 +256,7 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
         this.sbbEntityPool = newSbbEntityPool();
         this.sbbTypeRegistry = new SbbTypeRegistry(sbbLifecycleManager,
                 configuration.getSbbPoolMax());
+        this.sbbTypeRegistry.observeMasks(eventInterest::add);
         this.eventRouter.bindSbbEntityPool(this.sbbEntityPool);
         this.eventRouter.bindActivityEndHook(this::afterActivityEnded);
         // ADR 0007 D7 / P4-c — bind the fan-in gateway. It shipped with batch
@@ -2122,6 +2125,9 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
             transaction.recordTimerBind(sbbLocalObject);
             return;
         }
+        if (!(sbbLocalObject instanceof SimpleSbbLocalObject)) {
+            eventInterest.addUnknownReceiver();
+        }
         activityContext.attachImmediate(sbbLocalObject);
         timerPort.getBridge().bindActivityContext(sbbLocalObject, aci);
     }
@@ -2747,6 +2753,17 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
             case ATTACHMENT_COUNT_ZERO: return RemovalReason.ATTACHMENT_COUNT_ZERO;
             default:               return RemovalReason.SBB_SELF_REMOVE;
         }
+    }
+
+    /**
+     * Whether any SBB can receive events of this class: some event mask in use accepts
+     * it. {@code false} means firing it does nothing but pass the router's ring, a
+     * transaction and a mask check per attached SBB — a resource adaptor skips it
+     * ({@link RaBootstrapPort#hasReceiver}). The answer only ever turns from
+     * {@code false} to {@code true}.
+     */
+    public boolean hasReceiverFor(Class<?> eventClass) {
+        return eventClass != null && eventInterest.accepts(eventClass);
     }
 
     public void routeEvent(SleeEvent event, ActivityContextInterface aci) {
@@ -3471,6 +3488,7 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
                 },
                 0,
                 pooled);
+        localObject.getEntityState().observeMask(eventInterest::add);
         localObject.getEntityState().setEventMask(effectiveMask);
         if (sbb instanceof CmpBackedSbb) {
             CmpBackedSbb backed = (CmpBackedSbb) sbb;
@@ -3811,6 +3829,18 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
                     ? (ActivityContextHandle) handle
                     : new SimpleActivityContextHandle(handle.getId());
             endpoint.endActivity(ach);
+        }
+
+        @Override
+        public boolean hasReceiver(Class<? extends SleeEvent> eventType) {
+            return container.hasReceiverFor(eventType);
+        }
+
+        @Override
+        public double eventBacklog() {
+            EventRouter router = container.eventRouter;
+            int capacity = router.getRingCapacity();
+            return capacity <= 0 ? 0.0 : router.getRingLagSlots() / (double) capacity;
         }
     }
 

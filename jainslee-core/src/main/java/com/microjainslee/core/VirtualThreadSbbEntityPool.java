@@ -486,6 +486,17 @@ injectOffHeapForPrebuilt(sbb, sbbId);
         return slotPool.idleCount();
     }
 
+    /**
+     * Work the SBB threads have accepted and not finished: event deliveries (and the
+     * container's own entity tasks) queued for an entity, or running. With
+     * {@link EventDeliveryMode#ASYNC_COMMIT} this is where a backlog builds up — the router
+     * hands an event over and is done with it, so its ring stays empty however far the
+     * SBBs fall behind.
+     */
+    public long pendingTasks() {
+        return slotPool.pendingTasks();
+    }
+
     public ExecutorService getExecutor() {
         return executor;
     }

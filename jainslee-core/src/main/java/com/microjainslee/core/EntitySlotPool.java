@@ -24,6 +24,8 @@ final class EntitySlotPool {
     private final ExecutorService executor;
     private final int max;
     private final AtomicInteger created = new AtomicInteger();
+    /** Tasks the slots of this pool accepted and have not finished: queued or running. */
+    private final java.util.concurrent.atomic.LongAdder pendingTasks = new java.util.concurrent.atomic.LongAdder();
 
     EntitySlotPool(int min, int max, ExecutorService executor) {
         if (max < 1) {
@@ -45,11 +47,11 @@ final class EntitySlotPool {
         }
         if (created.get() < max) {
             if (created.incrementAndGet() <= max) {
-                return new EntitySlot(executor);
+                return new EntitySlot(executor, pendingTasks);
             }
             created.decrementAndGet();
         }
-        EntitySlot extra = new EntitySlot(executor);
+        EntitySlot extra = new EntitySlot(executor, pendingTasks);
         created.incrementAndGet();
         return extra;
     }
@@ -91,7 +93,7 @@ final class EntitySlotPool {
         int warmed = 0;
         while (warmed < target && created.get() < max) {
             if (created.incrementAndGet() <= max) {
-                EntitySlot slot = new EntitySlot(executor);
+                EntitySlot slot = new EntitySlot(executor, pendingTasks);
                 if (idle.offer(slot)) {
                     warmed++;
                 } else {
@@ -105,6 +107,11 @@ final class EntitySlotPool {
             }
         }
         return warmed;
+    }
+
+    /** Tasks queued for, or running on, the SBB threads of this pool. Never negative. */
+    long pendingTasks() {
+        return Math.max(0L, pendingTasks.sum());
     }
 
     int idleCount() {

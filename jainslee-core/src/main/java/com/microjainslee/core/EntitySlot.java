@@ -18,6 +18,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * Reusable virtual-thread event loop shell. The VT is spawned once and
@@ -44,6 +45,12 @@ final class EntitySlot {
     private final AtomicBoolean parked = new AtomicBoolean(true);
     private final AtomicBoolean shutdown = new AtomicBoolean(false);
     private final Future<?> loopFuture;
+    /**
+     * Tasks accepted by any slot of the pool and not finished yet: queued, or running. The
+     * slot keeps it, not the router, because only the slot knows about the tasks it drops
+     * ({@link #unbind()}); a count kept by the submitter would creep up with every one.
+     */
+    private final LongAdder pending;
 
     private volatile String externalId;
     private volatile long entityId;
@@ -51,7 +58,13 @@ final class EntitySlot {
     /** The virtual thread running {@link EventLoop} (spawned once, reused across bindings). */
     private volatile Thread loopThread;
 
+    /** A slot outside a pool counts its pending tasks for itself. */
     EntitySlot(ExecutorService owner) {
+        this(owner, new LongAdder());
+    }
+
+    EntitySlot(ExecutorService owner, LongAdder pending) {
+        this.pending = pending;
         this.loopFuture = owner.submit(new EventLoop());
     }
 
@@ -109,7 +122,14 @@ final class EntitySlot {
         this.externalId = null;
         this.entityId = 0L;
         this.boundSbb = null;
-        queue.clear();
+        int dropped = 0;
+        Runnable task;
+        while ((task = queue.poll()) != null) {
+            if (task != POISON) {
+                dropped++;
+            }
+        }
+        pending.add(-dropped);
         parked.set(true);
     }
 
@@ -120,6 +140,7 @@ final class EntitySlot {
         if (!isBound()) {
             throw new IllegalStateException("Entity slot is not bound: " + slotId);
         }
+        pending.increment();
         queue.offer(task);
     }
 
@@ -164,6 +185,8 @@ final class EntitySlot {
                                 // never let an exception escape the loop
                             }
                         }
+                    } finally {
+                        pending.decrement();
                     }
                 }
             } finally {
@@ -176,6 +199,8 @@ final class EntitySlot {
                         remaining.run();
                     } catch (Throwable ignored) {
                         // swallow
+                    } finally {
+                        pending.decrement();
                     }
                 }
             }

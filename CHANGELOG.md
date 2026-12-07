@@ -12,6 +12,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Built on jSS7 9.2.14-j25 (`ss7.version`): 9.2.13 adds the `TcapDialogAdmission` hook, 9.2.14
 applies `m3ua.heartbeatTime` (it was read from the JSON and ignored: 10 s whatever it said).
+jSS7 `b2fa603b4` and sctp `0853f82` (same versions, later commits): a link the M3UA heartbeat
+declares dead is aborted, not shut down, so it comes back seconds after the path does (ADR
+0007 §5.4).
 
 Active/active SS7 was limited to ~460 dialogs/s per GiB of heap: a dialog's state stayed
 for the 300 s idle timeout after the dialog had ended. Measured on the cluster lab
@@ -40,6 +43,15 @@ completes 93.9% with the rest refused, not timed out, and the recorded failover 
   the activity. Seen on the USSD gateway as one MO request handled twice (two AS calls, the
   second reply refused: 3% of the dialogs at 500 TPS on 1.2.4, 9.5% on 1.2.2), or handled
   only by the foreign entity. Such entities are no root candidates any more.
+- **`jainslee-core`: `RaBootstrapPort.eventBacklog()` sees a backlog with ASYNC_COMMIT
+  delivery.** It only read the router's ring, and with ASYNC_COMMIT the router hands an
+  event to the SBB's thread and is done with it: the ring stayed empty however far the SBBs
+  were behind, so ra-jss7 overload control refused nothing. The USSD gateway offered 2500
+  TPS on a host good for about 1500 filled its heap and lost its M3UA link. The backlog now
+  adds the work the SBB threads accepted and have not finished (counted in the entity
+  slots, so a delivery dropped with its entity is not counted for ever). Same run after the
+  fix: 67,079 dialogs refused, every client error a refusal, no link loss, 0 refused at
+  1000 TPS.
 - **`jainslee-core`: two threads firing the first events of one activity attach one mapped
   SBB entity.** With an IES dispatcher bound and no IES method on the SBB every lookup
   allocated a new entity id, so the single flight per id did not help: both threads attached

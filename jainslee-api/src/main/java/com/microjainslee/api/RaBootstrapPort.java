@@ -80,10 +80,11 @@ public interface RaBootstrapPort {
     }
 
     /**
-     * How full the SLEE's event queue is, {@code 0.0} (empty) to {@code 1.0} (full).
-     * An RA whose protocol can refuse new work (a TCAP abort with "resource
-     * limitation", SIP 503, Diameter TOO_BUSY) reads it to shed load before the SLEE
-     * falls behind on the work it already accepted.
+     * How far the SLEE is behind on the events it accepted, {@code 0.0} (nothing waiting)
+     * to {@code 1.0}: events waiting in the event queue plus deliveries handed to SBBs and
+     * not finished, relative to the queue's capacity. An RA whose protocol can refuse new
+     * work (a TCAP abort with "resource limitation", SIP 503, Diameter TOO_BUSY) reads it
+     * to shed load before the SLEE falls further behind.
      *
      * <p>Default {@code 0.0}: a bootstrap that does not know never reports a backlog.
      */

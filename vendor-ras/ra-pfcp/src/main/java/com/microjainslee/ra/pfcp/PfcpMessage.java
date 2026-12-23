@@ -53,6 +53,24 @@ public record PfcpMessage(PfcpMessageType type, long seid, int sequence, byte[] 
         return ie == null ? null : PfcpIes.parseNodeId(ie);
     }
 
+    /** UP Function Features IE (§8.2.25), or null when absent. */
+    public PfcpFunctionFeatures upFunctionFeatures() {
+        PfcpIe ie = first(PfcpIe.UP_FUNCTION_FEATURES);
+        return ie == null ? null : PfcpIes.parseFunctionFeatures(ie);
+    }
+
+    /** CP Function Features IE (§8.2.58), or null when absent. */
+    public PfcpFunctionFeatures cpFunctionFeatures() {
+        PfcpIe ie = first(PfcpIe.CP_FUNCTION_FEATURES);
+        return ie == null ? null : PfcpIes.parseFunctionFeatures(ie);
+    }
+
+    /** PFCPSMReq-Flags IE (§8.2.31), or null when absent. */
+    public PfcpSmReqFlags pfcpSmReqFlags() {
+        PfcpIe ie = first(PfcpIe.PFCPSM_REQ_FLAGS);
+        return ie == null ? null : PfcpIes.parsePfcpSmReqFlags(ie);
+    }
+
     public static PfcpMessage heartbeatRequest(int sequence) {
         return new PfcpMessage(PfcpMessageType.HEARTBEAT_REQUEST, 0, sequence, new byte[0]);
     }

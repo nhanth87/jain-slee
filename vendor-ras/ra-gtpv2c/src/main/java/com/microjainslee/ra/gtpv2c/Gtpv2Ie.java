@@ -21,6 +21,10 @@ public record Gtpv2Ie(int type, int instance, byte[] value) {
     public static final int FTEID = 87;
     public static final int BEARER_CONTEXT = 93;
     public static final int CHARGING_ID = 94;
+    /** TS 29.274 §8.32 — Bearer Flags (voice bearer / vSRVCC indicators). */
+    public static final int BEARER_FLAGS = 97;
+    /** TS 29.274 §8.103 — RAN/NAS Cause. */
+    public static final int RAN_NAS_CAUSE = 172;
     /** Lab alias — not IE 93 (that is Bearer Context). PAA is {@link #PDN_ADDRESS}. */
     public static final int UE_IP = 80;
     public static final int PDN_ADDRESS = 79;

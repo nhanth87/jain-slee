@@ -155,6 +155,19 @@ public final class ClientTransactions {
         tx.timeoutTimer = timer.newTimeout(t -> timedOut(tx), timeoutMillis, TimeUnit.MILLISECONDS);
     }
 
+    /**
+     * A CANCEL went out for this INVITE. RFC 3261 §9.1: without a final response within 64*T1 the client considers
+     * the INVITE cancelled and ends the transaction; the TU sees that as a timeout.
+     */
+    public void cancelled(SIPRequest invite) {
+        Tx tx = invite.getTopmostVia() == null ? null
+                : transactions.get(key(invite.getTopmostVia().getBranch(), Request.INVITE));
+        if (tx != null && !tx.done) {
+            tx.cancelTimers();
+            tx.timeoutTimer = timer.newTimeout(t -> timedOut(tx), timeoutMillis, TimeUnit.MILLISECONDS);
+        }
+    }
+
     /** Feed every inbound response; stops / slows retransmission (§17.1.1.2, §17.1.2.2). */
     public void onResponse(SIPResponse response) {
         if (response == null || response.getTopmostVia() == null || response.getCSeq() == null) {

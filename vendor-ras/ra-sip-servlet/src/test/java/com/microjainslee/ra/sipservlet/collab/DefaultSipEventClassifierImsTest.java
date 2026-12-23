@@ -48,6 +48,31 @@ public class DefaultSipEventClassifierImsTest {
     }
 
     @Test
+    public void inviteExtractsRouteValuesWithoutTheHeaderName() throws Exception {
+        String raw = """
+                INVITE sip:bob@ims.lab SIP/2.0\r
+                Via: SIP/2.0/UDP 10.0.0.9:5060;branch=z9hG4bKims2\r
+                Max-Forwards: 70\r
+                To: <sip:bob@ims.lab>\r
+                From: <sip:alice@ims.lab>;tag=t1\r
+                Call-ID: route-classify-1@10.0.0.9\r
+                CSeq: 1 INVITE\r
+                Contact: <sip:alice@10.0.0.9:5060>\r
+                Route: <sip:as@ims.lab;lr>, <sip:token@scscf.ims.lab;lr>\r
+                Record-Route: <sip:scscf.ims.lab;lr>\r
+                Content-Length: 0\r
+                \r
+                """;
+        var msg = new StringMsgParser().parseSIPMessage(raw.getBytes(StandardCharsets.US_ASCII), true, false, null);
+        SipInviteEvent e = (SipInviteEvent) new DefaultSipEventClassifier().classify(msg, "route-classify-1@10.0.0.9");
+
+        // Values are copied back into outbound Route headers by the SBBs; a "Route:" name
+        // prefix makes the outbound parse fail and the header is dropped on the wire.
+        assertEquals(java.util.List.of("<sip:as@ims.lab;lr>", "<sip:token@scscf.ims.lab;lr>"), e.route());
+        assertEquals(java.util.List.of("<sip:scscf.ims.lab;lr>"), e.recordRoute());
+    }
+
+    @Test
     public void register401ExtractsWwwAuthenticateForRelay() throws Exception {
         String raw = """
                 SIP/2.0 401 Unauthorized\r

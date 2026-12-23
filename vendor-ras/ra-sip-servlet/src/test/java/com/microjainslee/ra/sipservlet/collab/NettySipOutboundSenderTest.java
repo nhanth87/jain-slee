@@ -185,10 +185,14 @@ public class NettySipOutboundSenderTest {
                 Map.of(
                         "P-Asserted-Identity", List.of("<sip:alice@ims.example>"),
                         "P-Charging-Vector", List.of("icid-value=abc"),
+                        "Route", List.of("<sip:as@ims.example;lr>", "<sip:token@scscf.ims.example;lr>"),
                         "X-Evil", List.of("drop-me")
                 )));
 
         String wire = transport.sentMessages.get(0);
+        assertTrue("core-built Route (TS 24.229 §5.4.3.2/§5.4.3.4) must reach the wire:\n" + wire,
+                wire.contains("Route:") && wire.contains("<sip:as@ims.example;lr>")
+                        && wire.contains("<sip:token@scscf.ims.example;lr>"));
         assertTrue(wire.contains("P-Asserted-Identity: <sip:alice@ims.example>"));
         assertTrue(wire.contains("P-Charging-Vector: icid-value=abc"));
         assertFalse("non-whitelist must be dropped", wire.contains("X-Evil"));

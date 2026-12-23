@@ -22,10 +22,10 @@ class PfcpSessionStateTest {
         InetAddress ue = InetAddress.getByName("10.64.0.2");
         return List.of(
                 PfcpIes.createPdr(new PfcpPdr((short) 1, 254, PfcpIe.INTERFACE_ACCESS, f(0x1001, "192.0.2.16"), ue,
-                        1, List.of(1), List.of(), false, PfcpIes.OHR_GTPU_UDP_IPV4)),
+                        1, List.of(1), List.of(), PfcpIes.OHR_GTPU_UDP_IPV4)),
                 PfcpIes.createFar(new PfcpFar(1, PfcpIe.APPLY_FORW, f(0x2001, "192.0.2.13")), PfcpIe.INTERFACE_CORE),
                 PfcpIes.createPdr(new PfcpPdr((short) 2, 253, PfcpIe.INTERFACE_CORE, f(0x1002, "192.0.2.16"), ue,
-                        2, List.of(1), List.of(), false, PfcpIes.OHR_GTPU_UDP_IPV4)),
+                        2, List.of(1), List.of(), PfcpIes.OHR_GTPU_UDP_IPV4)),
                 PfcpIes.createFar(new PfcpFar(2, PfcpIe.APPLY_BUFF | PfcpIe.APPLY_NOCP, null), PfcpIe.INTERFACE_ACCESS),
                 PfcpIes.createQer(new PfcpQer(1)));
     }
@@ -66,10 +66,10 @@ class PfcpSessionStateTest {
         InetAddress ue = InetAddress.getByName("10.64.0.2");
         PfcpSessionState st = PfcpSessionState.empty().apply(List.of(
                 PfcpIes.createPdr(new PfcpPdr((short) 1, 255, PfcpIe.INTERFACE_ACCESS, f(0x3001, "192.0.2.16"), ue,
-                        1, List.of(), List.of(), false, PfcpIes.OHR_GTPU_UDP_IPV4)),
+                        1, List.of(), List.of(), PfcpIes.OHR_GTPU_UDP_IPV4)),
                 PfcpIes.createFar(new PfcpFar(1, PfcpIe.APPLY_FORW, null), PfcpIe.INTERFACE_CORE),
                 PfcpIes.createPdr(new PfcpPdr((short) 2, 254, PfcpIe.INTERFACE_CORE, null, ue,
-                        2, List.of(), List.of(), false, null)),
+                        2, List.of(), List.of(), null)),
                 PfcpIes.createFar(new PfcpFar(2, PfcpIe.APPLY_FORW, f(0x1002, "192.0.2.14")), PfcpIe.INTERFACE_ACCESS)));
         assertEquals(1, st.tunnels(9L).size());
         PfcpRule t = st.tunnels(9L).get(0);

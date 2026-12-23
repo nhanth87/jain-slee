@@ -8,7 +8,7 @@ import java.util.Map;
 
 /**
  * Immutable view of one PFCP session's rules at the UP function (TS 29.244 §5.2): the PDRs,
- * FARs and URRs installed so far. {@link #apply} folds a Session Establishment or Modification
+ * FARs, QERs and URRs installed so far. {@link #apply} folds a Session Establishment or Modification
  * Request's Create / Update / Remove IEs (§7.5.2, §7.5.4) into a new state; {@link #tunnels}
  * projects it onto the {@link PfcpRule} tunnel model (a PDR with a local F-TEID whose FAR
  * forwards with Outer Header Creation). A FAR that buffers or drops yields no tunnel until an
@@ -17,17 +17,20 @@ import java.util.Map;
 public final class PfcpSessionState {
 
     private static final PfcpSessionState EMPTY =
-            new PfcpSessionState(Map.of(), Map.of(), Map.of(), null);
+            new PfcpSessionState(Map.of(), Map.of(), Map.of(), Map.of(), null);
 
     private final Map<Integer, PfcpPdr> pdrs;
     private final Map<Integer, PfcpFar> fars;
+    private final Map<Integer, PfcpQer> qers;
     private final Map<Integer, PfcpUrr> urrs;
     private final InetAddress ueIpv4;
 
     private PfcpSessionState(Map<Integer, PfcpPdr> pdrs, Map<Integer, PfcpFar> fars,
-                             Map<Integer, PfcpUrr> urrs, InetAddress ueIpv4) {
+                             Map<Integer, PfcpQer> qers, Map<Integer, PfcpUrr> urrs,
+                             InetAddress ueIpv4) {
         this.pdrs = pdrs;
         this.fars = fars;
+        this.qers = qers;
         this.urrs = urrs;
         this.ueIpv4 = ueIpv4;
     }
@@ -47,6 +50,7 @@ public final class PfcpSessionState {
     public PfcpSessionState apply(List<PfcpIe> ies) {
         Map<Integer, PfcpPdr> p = new LinkedHashMap<>(pdrs);
         Map<Integer, PfcpFar> f = new LinkedHashMap<>(fars);
+        Map<Integer, PfcpQer> q = new LinkedHashMap<>(qers);
         Map<Integer, PfcpUrr> u = new LinkedHashMap<>(urrs);
         InetAddress ue = ueIpv4;
         for (PfcpIe ie : ies) {
@@ -61,6 +65,10 @@ public final class PfcpSessionState {
                 case PfcpIe.CREATE_FAR -> {
                     PfcpFar far = PfcpIes.parseFar(ie);
                     f.put(far.farId(), far);
+                }
+                case PfcpIe.CREATE_QER -> {
+                    PfcpQer qer = PfcpIes.parseQer(ie);
+                    q.put(qer.qerId(), qer);
                 }
                 case PfcpIe.CREATE_URR -> {
                     PfcpUrr urr = PfcpIes.parseUrr(ie);
@@ -77,6 +85,20 @@ public final class PfcpSessionState {
                             upd.remote() != null ? upd.remote() : old.remote(), null,
                             upd.barId() != null ? upd.barId() : old.barId()));
                 }
+                case PfcpIe.UPDATE_QER -> {
+                    PfcpQer upd = PfcpIes.parseUpdateQer(ie);
+                    PfcpQer old = q.get(upd.qerId());
+                    if (old == null) {
+                        throw new RuleNotFound("Update QER " + upd.qerId() + " not installed");
+                    }
+                    // §7.5.4.5 NOTE 1: IEs that need no change are absent and keep their previous values.
+                    boolean gatePresent = PfcpIes.find(PfcpIes.children(ie), PfcpIe.GATE_STATUS) != null;
+                    q.put(upd.qerId(), new PfcpQer(upd.qerId(),
+                            gatePresent ? upd.gateStatus() : old.gateStatus(),
+                            upd.mbr() != null ? upd.mbr() : old.mbr(),
+                            upd.gbr() != null ? upd.gbr() : old.gbr(),
+                            upd.qfi() != null ? upd.qfi() : old.qfi()));
+                }
                 case PfcpIe.REMOVE_PDR -> {
                     int id = PfcpIes.parseRemovedId(ie);
                     if (p.remove(id) == null) {
@@ -89,10 +111,16 @@ public final class PfcpSessionState {
                         throw new RuleNotFound("Remove FAR " + id + " not installed");
                     }
                 }
+                case PfcpIe.REMOVE_QER -> {
+                    int id = PfcpIes.parseRemovedQerId(ie);
+                    if (q.remove(id) == null) {
+                        throw new RuleNotFound("Remove QER " + id + " not installed");
+                    }
+                }
                 default -> { }
             }
         }
-        return new PfcpSessionState(Map.copyOf(p), Map.copyOf(f), Map.copyOf(u), ue);
+        return new PfcpSessionState(Map.copyOf(p), Map.copyOf(f), Map.copyOf(q), Map.copyOf(u), ue);
     }
 
     /**
@@ -157,5 +185,10 @@ public final class PfcpSessionState {
 
     public Map<Integer, PfcpPdr> pdrs() {
         return pdrs;
+    }
+
+    /** QoS Enforcement Rules installed so far, keyed by QER ID (the IDs a PDR refers to). */
+    public Map<Integer, PfcpQer> qers() {
+        return qers;
     }
 }

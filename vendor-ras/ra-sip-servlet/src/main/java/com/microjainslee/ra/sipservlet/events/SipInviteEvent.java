@@ -26,7 +26,8 @@ public record SipInviteEvent(
         List<String> route,
         String sdpBody,
         String contentType,
-        Map<String, List<String>> imsHeaders
+        Map<String, List<String>> imsHeaders,
+        String toTag
 ) implements SipEvent {
 
     public SipInviteEvent {
@@ -36,6 +37,19 @@ public record SipInviteEvent(
         sdpBody = sdpBody == null ? "" : sdpBody;
         contentType = contentType == null ? "" : contentType;
         imsHeaders = copyIms(imsHeaders);
+        toTag = toTag == null ? "" : toTag;
+    }
+
+    /** INVITE outside a dialog. */
+    public SipInviteEvent(String callId, String fromUri, String toUri, String contactUri, List<String> viaHeaders,
+                          List<String> recordRoute, List<String> route, String sdpBody, String contentType,
+                          Map<String, List<String>> imsHeaders) {
+        this(callId, fromUri, toUri, contactUri, viaHeaders, recordRoute, route, sdpBody, contentType, imsHeaders, "");
+    }
+
+    /** RFC 3261 §12.2: a To tag makes it a re-INVITE inside an existing dialog. */
+    public boolean inDialog() {
+        return !toTag.isEmpty();
     }
 
     /** Legacy / lab callers without IMS map. */

@@ -8,6 +8,8 @@ final class PfcpPeer {
     final InetSocketAddress address;
     volatile boolean associated;
     volatile int peerRecovery = -1;
+    volatile PfcpFunctionFeatures features;
+    volatile PfcpNodeId nodeId;
     volatile String evidence = "no-association";
 
     PfcpPeer(InetSocketAddress address) {

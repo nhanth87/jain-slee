@@ -7,13 +7,17 @@
 package com.microjainslee.ra.sipservlet.collab;
 
 import com.microjainslee.api.ActivityHandle;
+import com.microjainslee.ra.sipservlet.command.SipLeg;
 import gov.nist.javax.sip.message.SIPMessage;
 import gov.nist.javax.sip.message.SIPRequest;
 import gov.nist.javax.sip.message.SIPResponse;
 import gov.nist.javax.sip.parser.StringMsgParser;
 
+import javax.sip.address.URI;
 import javax.sip.header.ContactHeader;
 import javax.sip.header.FromHeader;
+import javax.sip.header.RSeqHeader;
+import javax.sip.header.RecordRouteHeader;
 import javax.sip.header.ToHeader;
 import javax.sip.message.Request;
 
@@ -58,6 +62,43 @@ public final class DialogRegistry {
         private volatile SentMessage ackFor2xx;
         private volatile String ackFor2xxKey;
 
+        /**
+         * The latest request received per method, with where it came from. A response answers one of
+         * these, never just "the last request": a PRACK or UPDATE can arrive while the INVITE is pending.
+         */
+        private final Map<String, Inbound> inbound = new ConcurrentHashMap<>();
+        private volatile String lastAnsweredMethod;
+
+        // Near leg: the UA that sent the first INVITE. We are the UAS of that dialog.
+        private volatile SIPRequest nearRequest;
+        private volatile List<String> nearRouteSet = List.of();
+        private volatile SIPResponse nearInvite2xx;
+        private volatile boolean nearAcked;
+        /** Our sequence toward the UA: empty at first, then +1 per request, independent of the UA's (§12.1.1, §12.2.1.1). */
+        private final AtomicLong nearCseq = new AtomicLong();
+        /**
+         * Our To-tag toward the UA — the local tag of the near-leg dialog ID (§12.1.1, "the local tag component
+         * of the dialog ID MUST be set to the tag in the To field in the response"). Generated lazily, stable per
+         * dialog, and restored from portable meta after failover so the near dialog keeps the same tag (P1-9).
+         */
+        private volatile String nearLocalTag;
+
+        // Far leg: the dialog created by our INVITE. We are its UAC, with our own CSeq sequence (RFC 3261 §12.2.1.1).
+        private final AtomicLong farCseq = new AtomicLong();
+        private volatile SIPRequest farInvite;
+        private volatile SIPResponse farDialogResponse;
+        private volatile URI farTarget;
+        private volatile List<String> farRouteSet = List.of();
+        private volatile SIPResponse farInvite2xx;
+        private volatile boolean farAcked;
+        /** Reliable provisional responses by RSeq (RFC 3262 §4). */
+        private final Map<Long, SIPResponse> reliableProvisionals = new ConcurrentHashMap<>();
+        /** Last RSeq processed per (CSeq number, To tag). */
+        private final Map<String, Long> lastRseq = new java.util.HashMap<>();
+        private volatile boolean farProvisionalReceived;
+        private volatile boolean farFinalReceived;
+        private volatile boolean cancelPending;
+
         Dialog(String callId, ActivityHandle handle) {
             this.callId = callId;
             this.handle = handle;
@@ -99,6 +140,11 @@ public final class DialogRegistry {
         }
 
         void recordAck(SIPResponse acked, SentMessage ack) {
+            if (acked == nearInvite2xx) {
+                nearAcked = true;
+            } else {
+                farAcked = true;
+            }
             this.ackFor2xx = ack;
             this.ackFor2xxKey = invite2xxKey(acked);
         }
@@ -130,16 +176,507 @@ public final class DialogRegistry {
         void seedLastRequest(SIPRequest request) {
             if (request != null) {
                 this.lastRequest = request;
-                touchActivity();
+                noteRequest(request, peer, transport, SipLeg.NEAR);
             }
         }
 
         void seedLastResponse(SIPResponse response) {
             if (response != null) {
                 this.lastResponse = response;
+                noteResponse(response);
+                farAcked = true;
                 touchActivity();
             }
         }
+
+        // ── which leg ────────────────────────────────────────────────
+
+        /** A request from the far leg (§12.1.2): From = far's tag, To = our far tag. Anything else is the UA's side. */
+        SipLeg legOf(SIPRequest req) {
+            String farRemote = farRemoteTag();
+            String farLocal = farLocalTag();
+            if (farRemote != null && farLocal != null
+                    && farRemote.equals(req.getFromTag()) && farLocal.equals(req.getToTag())) {
+                return SipLeg.FAR;
+            }
+            // A near-leg in-dialog request, or an initial request from the caller, is NEAR.
+            return SipLeg.NEAR;
+        }
+
+        /**
+         * RFC 3261 §12.2.2: a request with a To tag is an in-dialog request only when Call-ID <em>and both tags</em>
+         * match one of this dialog's legs (local + remote, from the correct leg). A request with no To tag is an
+         * initial request — it never matches an existing dialog, it opens a new one (§12.1.2).
+         *
+         * <p>A tag that is not known yet (local tag not generated / remote tag not seen) is not treated as a
+         * mismatch on that axis; a tag that IS known and differs is a mismatch.</p>
+         */
+        public boolean matchesNoDialog(SIPRequest req) {
+            String toTag = req.getToTag();
+            if (toTag == null) {
+                return false;
+            }
+            String fromTag = req.getFromTag();
+            String farLocal = farLocalTag();
+            String farRemote = farRemoteTag();
+            boolean farLocalMatches = farLocal == null || farLocal.equals(toTag);
+            boolean farRemoteMatches = farRemote == null || farRemote.equals(fromTag);
+            if (farLocal != null && farLocal.equals(toTag) && farRemoteMatches) {
+                // To-tag identifies the far leg; accept when remote tag matches (or not yet established).
+                if (farRemote == null || farRemote.equals(fromTag)) {
+                    return false;
+                }
+            }
+            String nearLocal = nearLocalTagValue();
+            String nearRemote = nearRemoteTag();
+            boolean nearLocalKnown = nearLocal != null;
+            boolean nearRemoteKnown = nearRemote != null;
+            boolean nearLocalOk = !nearLocalKnown || nearLocal.equals(toTag);
+            boolean nearRemoteOk = !nearRemoteKnown || nearRemote.equals(fromTag);
+            if (nearLocalOk && nearRemoteOk) {
+                // Matches near leg (any unknown tag axis is treated as not-yet-established, not a mismatch).
+                // But only if at least one tag actually identifies this dialog.
+                if (nearLocalKnown || nearRemoteKnown) {
+                    return false;
+                }
+            }
+            // If far side was a candidate by toTag but remote mismatched, fall through to near check above.
+            // No leg matched.
+            return true;
+        }
+
+        /**
+         * Which leg a response belongs to, or {@code null} when its dialog ID (Call-ID + From tag + To tag,
+         * §12) matches neither leg. A response matches a dialog when its tag pair equals that dialog's local/remote
+         * tag pair (RFC 3261 §12.2.1.2 / §12.1.2). Either orientation is accepted because a response echoes the
+         * request's From/To: for a request we sent (UAC role) From=local,To=remote; for a request we received (UAS
+         * role) From=remote,To=local.
+         */
+        public SipLeg legOf(SIPResponse resp) {
+            if (resp.getCSeq() != null && Request.REGISTER.equals(resp.getCSeq().getMethod())) {
+                // RFC 3261 §10.2 (rfc3261.txt:3168): "A REGISTER request does not establish a dialog."
+                // A REGISTER response belongs to a transaction, not a dialog: outbound REGISTERs are
+                // far-leg transactions that mint a fresh From tag per transaction
+                // (NettySipOutboundSender.sendRegister), so there are no dialog tags to match.
+                // Classify it FAR (the leg the REGISTER was sent on), as before the §12 hardening.
+                return SipLeg.FAR;
+            }
+            String fromTag = resp.getFromTag();
+            String toTag = resp.getToTag();
+            String farLocal = farLocalTag();
+            String farRemote = farRemoteTag();
+            if (farLocal != null && farLocal.equals(fromTag)) {
+                // UAC-side response to our far request: From=farLocal, To=farRemote (or first response establishes it).
+                if (farRemote == null || (toTag != null && farRemote.equals(toTag))) {
+                    return SipLeg.FAR;
+                }
+                // From matches the far leg but To is a foreign tag — a forked/stale response (§12.2.1.2).
+                return null;
+            }
+            if (farRemote != null && farRemote.equals(fromTag)) {
+                // UAS-side response on the far leg (echoed From=farRemote, To=farLocal).
+                if (farLocal != null && farLocal.equals(toTag)) {
+                    return SipLeg.FAR;
+                }
+                if (farLocal != null) {
+                    return null;
+                }
+            }
+            String nearLocal = nearLocalTagValue();
+            String nearRemote = nearRemoteTag();
+            if (nearRemote != null && nearRemote.equals(fromTag)) {
+                // UAS-side response to a request received from UA: From=nearRemote, To=nearLocal.
+                if (nearLocal != null && nearLocal.equals(toTag)) {
+                    return SipLeg.NEAR;
+                }
+                if (nearLocal != null) {
+                    return null;
+                }
+            }
+            if (nearLocal != null && nearLocal.equals(fromTag)) {
+                // UAC-side response to a request we sent to UA: From=nearLocal, To=nearRemote.
+                if (nearRemote != null && nearRemote.equals(toTag)) {
+                    return SipLeg.NEAR;
+                }
+                if (nearRemote != null) {
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        // ── inbound requests ─────────────────────────────────────────
+
+        void noteRequest(SIPRequest req, InetSocketAddress from, String via, SipLeg leg) {
+            if (!Request.ACK.equals(req.getMethod())) {
+                inbound.put(req.getMethod(), new Inbound(req, from, via, leg));
+            }
+            boolean target = Request.INVITE.equals(req.getMethod()) || Request.UPDATE.equals(req.getMethod());
+            if (leg == SipLeg.NEAR) {
+                setReplyPeer(from, via);
+                // Contact of INVITE / UPDATE refreshes the remote target (§12.2); other requests have none.
+                if (nearRequest == null || target) {
+                    if (nearRequest == null || !Request.INVITE.equals(nearRequest.getMethod())) {
+                        // §12.1.1: the UAS takes the Record-Route list in the order of the request.
+                        nearRouteSet = recordRoutes(req);
+                    }
+                    nearRequest = req;
+                }
+            } else {
+                touchActivity();
+                if (target) {
+                    refreshFarTarget(req);
+                }
+            }
+        }
+
+        /**
+         * The request a response answers: the pending one of {@code method}, or, without a method, the
+         * last request if it is still unanswered, else the pending INVITE.
+         */
+        public Inbound requestToAnswer(String method) {
+            if (method != null && !method.isBlank()) {
+                return inbound.get(method);
+            }
+            Inbound last = lastRequest == null ? null : inbound.get(lastRequest.getMethod());
+            if (last != null && !last.answered()) {
+                return last;
+            }
+            Inbound invite = inbound.get(Request.INVITE);
+            return invite != null && !invite.answered() ? invite : last;
+        }
+
+        public Inbound inbound(String method) { return inbound.get(method); }
+
+        void noteAnswered(Inbound in, int status) {
+            if (status >= 200) {
+                in.answered = true;
+                lastAnsweredMethod = in.request().getMethod();
+            }
+        }
+
+        /** Method of the last request that got its final answer, or {@code null}. */
+        public String lastAnsweredMethod() { return lastAnsweredMethod; }
+
+        /** RFC 3261 §9.2: the INVITE this CANCEL names (same branch and CSeq number), answered or not; else null. */
+        public Inbound inviteNamedBy(SIPRequest cancel) {
+            Inbound invite = inbound.get(Request.INVITE);
+            if (cancel == null || invite == null
+                    || cancel.getTopmostVia() == null || invite.request().getTopmostVia() == null
+                    || cancel.getCSeq() == null || invite.request().getCSeq() == null) {
+                return null;
+            }
+            String branch = invite.request().getTopmostVia().getBranch();
+            return branch != null && branch.equals(cancel.getTopmostVia().getBranch())
+                    && cancel.getCSeq().getSeqNumber() == invite.request().getCSeq().getSeqNumber() ? invite : null;
+        }
+
+        public SIPRequest nearRequest() { return nearRequest; }
+        public List<String> nearRouteSet() { return nearRouteSet; }
+
+        /**
+         * The near-leg local tag (§12.1.1): our To-tag toward the UA. Generated on first use and cached, so
+         * the outbound sender and the portable exporter agree on one tag per dialog.
+         */
+        public String nearLocalTag() {
+            String t = nearLocalTag;
+            if (t == null) {
+                synchronized (this) {
+                    t = nearLocalTag;
+                    if (t == null) {
+                        t = newTag();
+                        nearLocalTag = t;
+                    }
+                }
+            }
+            return t;
+        }
+
+        /** The near local tag if already known, without generating one (for matching). */
+        public String nearLocalTagValue() {
+            return nearLocalTag;
+        }
+
+        void seedNearLocalTag(String tag) {
+            if (tag != null && !tag.isBlank()) {
+                nearLocalTag = tag;
+            }
+        }
+
+        /** Near-leg remote tag (§12.1.1): the tag in the From field of the request (the UA's tag). */
+        public String nearRemoteTag() {
+            SIPRequest n = nearRequest;
+            return n == null ? null : n.getFromTag();
+        }
+
+        /** Far-leg local tag (§12.1.2): the tag in the From field of our far INVITE. */
+        public String farLocalTag() {
+            SIPRequest f = farInvite;
+            return f == null ? null : f.getFromTag();
+        }
+
+        /** Far-leg remote tag (§12.1.2): the tag in the To field of the far response. */
+        public String farRemoteTag() {
+            SIPResponse r = farDialogResponse;
+            return r == null ? null : r.getToTag();
+        }
+
+        private static String newTag() {
+            return Long.toHexString(java.util.concurrent.ThreadLocalRandom.current().nextLong() & 0x7fffffffffffffffL);
+        }
+
+        /** True once this dialog has any per-call state (a near INVITE or a far INVITE) — i.e. it is not brand new. */
+        public boolean hasEstablishedState() {
+            return nearRequest != null || farInvite != null;
+        }
+
+        /**
+         * RFC 3261 §12.2.1.2: a response whose dialog identifier does not match is a stale/forked response and
+         * must not complete or corrupt this dialog's transaction. Positive-proof only: returns true when a known
+         * tag axis proves mismatch; unknown tag axes are treated as not-yet-established (not a mismatch).
+         *
+         * <p>Either tag orientation is accepted per leg (request we sent: From=local,To=remote; request we
+         * received: From=remote,To=local) because both are the same dialog identifier.</p>
+         */
+        public boolean isMismatchedDialogResponse(SIPResponse resp) {
+            if (resp.getCSeq() != null && Request.REGISTER.equals(resp.getCSeq().getMethod())) {
+                // RFC 3261 §10.2 (rfc3261.txt:3168): a REGISTER request does not establish a dialog,
+                // so §12.2.1.2 dialog-ID matching does not apply to its responses; they are matched
+                // by transaction (§17.1.3). Discarding them on tag mismatch drops the REGISTER 200
+                // at every relay hop (P1-59: far REGISTERs carry a fresh From tag per transaction).
+                return false;
+            }
+            String fromTag = resp.getFromTag();
+            String toTag = resp.getToTag();
+            if (toTag == null) {
+                return false;
+            }
+            String farLocal = farLocalTag();
+            String farRemote = farRemoteTag();
+            boolean farLocalKnown = farLocal != null;
+            boolean farRemoteKnown = farRemote != null;
+
+            if (farLocalKnown && farLocal.equals(fromTag)) {
+                return farRemoteKnown && !farRemote.equals(toTag);
+            }
+            if (farRemoteKnown && farRemote.equals(fromTag)) {
+                return farLocalKnown && !farLocal.equals(toTag);
+            }
+
+            String nearLocal = nearLocalTagValue();
+            String nearRemote = nearRemoteTag();
+            boolean nearLocalKnown = nearLocal != null;
+            boolean nearRemoteKnown = nearRemote != null;
+
+            if (nearRemoteKnown && nearRemote.equals(fromTag)) {
+                return nearLocalKnown && !nearLocal.equals(toTag);
+            }
+            if (nearLocalKnown && nearLocal.equals(fromTag)) {
+                return nearRemoteKnown && !nearRemote.equals(toTag);
+            }
+
+            // From-tag matches no known leg tag at all. If both legs already have at least one identifying
+            // tag, the response belongs to no known dialog leg.
+            boolean farHasId = farLocalKnown || farRemoteKnown;
+            boolean nearHasId = nearLocalKnown || nearRemoteKnown;
+            if (farHasId && nearHasId) {
+                return true;
+            }
+            if (farLocalKnown && farRemoteKnown) {
+                return true;
+            }
+            if (nearLocalKnown && nearRemoteKnown) {
+                return true;
+            }
+            return false;
+        }
+
+        // ── far leg ──────────────────────────────────────────────────
+
+        public long nextNearCseq() { return nearCseq.incrementAndGet(); }
+        public long nextFarCseq() { return farCseq.incrementAndGet(); }
+        public long farCseq() { return farCseq.get(); }
+
+        void seedFarCseq(long value) {
+            farCseq.updateAndGet(cur -> Math.max(cur, value));
+        }
+
+        /** After a failover the exact numbers are lost; the highest of both legs keeps each one increasing. */
+        void seedCseqs(long highest) {
+            seedFarCseq(highest);
+            nearCseq.updateAndGet(cur -> Math.max(cur, highest));
+        }
+
+        long highestCseq() {
+            return Math.max(cseq.get(), Math.max(farCseq.get(), nearCseq.get()));
+        }
+
+        /** The INVITE about to go out on the far leg; CANCEL copies its branch, Request-URI and CSeq (§9.1). */
+        void recordFarInvite(SIPRequest invite) {
+            farProvisionalReceived = false;
+            farFinalReceived = false;
+            cancelPending = false;
+            reliableProvisionals.clear();
+            farInvite = invite;
+            if (invite.getCSeq() != null) {
+                seedFarCseq(invite.getCSeq().getSeqNumber());
+            }
+        }
+
+        public SIPRequest farInvite() { return farInvite; }
+        /** The response that defines the far dialog (tags, target): the latest 2xx, else the latest 1xx with a tag. */
+        public SIPResponse farDialogResponse() { return farDialogResponse; }
+        public boolean farConfirmed() { return farInvite2xx != null; }
+        public URI farTarget() { return farTarget; }
+        public List<String> farRouteSet() { return farRouteSet; }
+        public boolean farProvisionalReceived() { return farProvisionalReceived; }
+        public boolean farFinalReceived() { return farFinalReceived; }
+        public boolean cancelPending() { return cancelPending; }
+        void setCancelPending(boolean value) { this.cancelPending = value; }
+
+        /**
+         * RFC 3262 §4: a reliable provisional is processed only when it is the first one or its RSeq is exactly one
+         * higher than the last one processed. A repeated RSeq is a retransmission, a gap is out of order; both are
+         * discarded (the sender retransmits until the PRACK).
+         */
+        public boolean acceptReliable(SIPResponse resp) {
+            if (resp.getStatusCode() <= 100 || resp.getStatusCode() >= 200 || resp.getCSeq() == null
+                    || !Request.INVITE.equals(resp.getCSeq().getMethod())
+                    || !(resp.getHeader(RSeqHeader.NAME) instanceof RSeqHeader rseq) || !requires100rel(resp)) {
+                return true;
+            }
+            String key = resp.getCSeq().getSeqNumber() + "|" + resp.getToTag();
+            long number = rseq.getSequenceNumber();
+            synchronized (lastRseq) {
+                Long last = lastRseq.get(key);
+                if (last != null && number != last + 1) {
+                    return false;
+                }
+                lastRseq.put(key, number);
+                return true;
+            }
+        }
+
+        private static boolean requires100rel(SIPResponse resp) {
+            java.util.ListIterator<?> it = resp.getHeaders(javax.sip.header.RequireHeader.NAME);
+            while (it != null && it.hasNext()) {
+                if (it.next() instanceof javax.sip.header.RequireHeader r && "100rel".equalsIgnoreCase(r.getOptionTag())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** The reliable provisional with this RSeq, or the newest one when {@code rseq} is null. */
+        public SIPResponse reliableProvisional(Long rseq) {
+            if (rseq != null) {
+                return reliableProvisionals.get(rseq);
+            }
+            return reliableProvisionals.entrySet().stream().max(Map.Entry.comparingByKey())
+                    .map(Map.Entry::getValue).orElse(null);
+        }
+
+        /** The 2xx to INVITE that still needs our ACK, far leg first; else the last one (a repeated ACK). */
+        public SIPResponse invite2xxToAck() {
+            if (farInvite2xx != null && !farAcked) {
+                return farInvite2xx;
+            }
+            return nearInvite2xx != null && !nearAcked ? nearInvite2xx : farInvite2xx;
+        }
+
+        /** Our ACK for {@code resp} went out. @return the leg it belongs to */
+        SipLeg ackLeg(SIPResponse resp) {
+            return resp == nearInvite2xx ? SipLeg.NEAR : SipLeg.FAR;
+        }
+
+        void noteResponse(SIPResponse resp) {
+            if (resp.getCSeq() == null) {
+                return;
+            }
+            int status = resp.getStatusCode();
+            boolean invite = Request.INVITE.equals(resp.getCSeq().getMethod());
+            SipLeg leg = legOf(resp);
+            if (leg == null) {
+                // The response's dialog ID matches neither leg — a forked or stale response (§12.2.1.2,
+                // §17.1.3). It must not complete any transaction or overwrite dialog state.
+                return;
+            }
+            if (leg == SipLeg.NEAR) {
+                if (invite && status / 100 == 2) {
+                    nearInvite2xx = resp;
+                    nearAcked = false;
+                }
+                return;
+            }
+            if (invite && status < 200) {
+                farProvisionalReceived = true;
+                if (resp.getHeader(RSeqHeader.NAME) instanceof RSeqHeader rseq) {
+                    reliableProvisionals.put((long) rseq.getSequenceNumber(), resp);
+                }
+            }
+            if (invite && status >= 200) {
+                farFinalReceived = true;
+            }
+            if (invite && status / 100 == 2) {
+                farInvite2xx = resp;
+                farAcked = false;
+            }
+            boolean establishes = invite && status > 100 && status < 300 && resp.getToTag() != null;
+            if (establishes && (status >= 200 || farInvite2xx == null)) {
+                if (farInvite2xx == null || farDialogResponse == null || farDialogResponse.getStatusCode() < 200) {
+                    // §12.1.2: the UAC takes the Record-Route list of the response in reverse; fixed once confirmed.
+                    List<String> routes = new ArrayList<>(recordRoutes(resp));
+                    java.util.Collections.reverse(routes);
+                    farRouteSet = List.copyOf(routes);
+                }
+                farDialogResponse = resp;
+            }
+            if (status < 300 && (establishes || Request.UPDATE.equals(resp.getCSeq().getMethod()))) {
+                refreshFarTarget(resp);
+            }
+        }
+
+        private void refreshFarTarget(SIPMessage msg) {
+            if (msg.getHeader(ContactHeader.NAME) instanceof ContactHeader c
+                    && c.getAddress() != null && c.getAddress().getURI() != null) {
+                farTarget = (URI) c.getAddress().getURI().clone();
+            }
+        }
+
+        /** Record-Route values ({@code <uri>;params}, no header name) in message order. */
+        static List<String> recordRoutes(SIPMessage msg) {
+            List<String> out = new ArrayList<>();
+            java.util.ListIterator<?> it = msg.getHeaders(RecordRouteHeader.NAME);
+            while (it != null && it.hasNext()) {
+                if (it.next() instanceof gov.nist.javax.sip.header.SIPHeader h) {
+                    out.add(h.getValue().trim());
+                }
+            }
+            return List.copyOf(out);
+        }
+    }
+
+    /** A request received from one leg, with the address its response goes back to. */
+    public static final class Inbound {
+        private final SIPRequest request;
+        private final InetSocketAddress peer;
+        private final String transport;
+        private final SipLeg leg;
+        private volatile boolean answered;
+
+        Inbound(SIPRequest request, InetSocketAddress peer, String transport, SipLeg leg) {
+            this.request = request;
+            this.peer = peer;
+            this.transport = transport;
+            this.leg = leg;
+        }
+
+        public SIPRequest request() { return request; }
+        public InetSocketAddress peer() { return peer; }
+        public String transport() { return transport; }
+        public SipLeg leg() { return leg; }
+        /** A final response went out. */
+        public boolean answered() { return answered; }
     }
 
     /**
@@ -168,7 +705,8 @@ public final class DialogRegistry {
             String remoteContactUri,
             String method,
             String farFromUri,
-            String farFromTag
+            String farFromTag,
+            String nearLocalTag
     ) implements java.io.Serializable {
         private static final long serialVersionUID = 3L;
 
@@ -183,7 +721,7 @@ public final class DialogRegistry {
                 String remoteTransport,
                 long cseq) {
             this(callId, peerHost, peerPort, transport, remotePeerHost, remotePeerPort,
-                    remoteTransport, cseq, null, null, null, null, null, null, null, null, null);
+                    remoteTransport, cseq, null, null, null, null, null, null, null, null, null, null);
         }
 
         public boolean hasWireEssentials() {
@@ -227,6 +765,7 @@ public final class DialogRegistry {
             putIfPresent(attrs, "method", method);
             putIfPresent(attrs, "farFromUri", farFromUri);
             putIfPresent(attrs, "farFromTag", farFromTag);
+            putIfPresent(attrs, "nearLocalTag", nearLocalTag);
             return attrs;
         }
 
@@ -285,7 +824,8 @@ public final class DialogRegistry {
                     attrs.get("remoteContactUri"),
                     attrs.get("method"),
                     attrs.get("farFromUri"),
-                    attrs.get("farFromTag"));
+                    attrs.get("farFromTag"),
+                    attrs.get("nearLocalTag"));
         }
 
         private static int parsePort(String s, int def) {
@@ -362,6 +902,19 @@ public final class DialogRegistry {
         return existing;
     }
 
+    /**
+     * RFC 3261 §17.2.1: the ACK of a final non-2xx has the branch of its INVITE and belongs to that server
+     * transaction. (The ACK of a 2xx is a transaction of its own, with a new branch, and is the TU's business.)
+     */
+    public boolean acksNon2xx(SIPRequest ack) {
+        String key = serverTxKey(ack);
+        ServerTransaction tx = serverTransactions.get(
+                key.substring(0, key.length() - Request.ACK.length()) + Request.INVITE);
+        SentMessage last = tx == null ? null : tx.lastResponse;
+        // "SIP/2.0 4xx": the class digit of the status line.
+        return last != null && last.wire().length > 8 && last.wire()[8] >= '3';
+    }
+
     /** Remember the latest response sent on {@code req}'s server transaction. */
     public void recordServerResponse(SIPRequest req, SentMessage response) {
         ServerTransaction tx = serverTransactions.get(serverTxKey(req));
@@ -392,24 +945,60 @@ public final class DialogRegistry {
     /** Create-or-update the dialog for an inbound message. */
     public Dialog recordInbound(String callId, ActivityHandle handle, Object sipMessage,
                                 InetSocketAddress peer, String transport) {
-        Dialog dialog = dialogs.computeIfAbsent(callId, id -> new Dialog(id, handle));
+        Dialog dialog = dialogs.get(callId);
+        if (dialog != null && sipMessage instanceof SIPRequest req
+                && isNewInitialInvite(req, dialog)) {
+            // RFC 3261 §12: a new initial INVITE (a transaction the layer has not seen — §17.2.3 — with no To
+            // tag) that reuses a Call-ID already owned by a stale/ended dialog opens a NEW dialog. Every piece of
+            // far-leg state (tags, route set, remote target, CSeq) from the old dialog is discarded so it can never
+            // answer the new call.
+            dialog = new Dialog(callId, handle);
+            dialogs.put(callId, dialog);
+        } else if (dialog == null) {
+            dialog = dialogs.computeIfAbsent(callId, id -> new Dialog(id, handle));
+        }
         if (sipMessage instanceof SIPRequest req) {
             dialog.lastRequest = req;
             long cseq = req.getCSeq() != null ? req.getCSeq().getSeqNumber() : 0L;
             dialog.cseq.updateAndGet(cur -> Math.max(cur, cseq));
-            // Only requests update the reply peer (UA). Responses from the trunk
-            // must not steal the return path.
-            dialog.setReplyPeer(peer, transport);
+            // Only requests of the UA's leg update the reply peer. A request or a response
+            // from the trunk must not steal the path back to the UA.
+            dialog.noteRequest(req, peer, transport, dialog.legOf(req));
         } else if (sipMessage instanceof SIPResponse resp) {
+            // RFC 3261 §12 / §12.2.1.2: a response whose dialog ID (Call-ID + both tags) does not match
+            // either leg must not complete or overwrite dialog state. The adaptor also discards it before
+            // recordInbound(), but keep this defensive so no future caller can poison state.
+            if (dialog.hasEstablishedState() && dialog.isMismatchedDialogResponse(resp)) {
+                return dialog;
+            }
             dialog.lastResponse = resp;
+            dialog.noteResponse(resp);
             dialog.touchActivity();
         }
         return dialog;
     }
 
+    /**
+     * RFC 3261 §12: a dialog is identified by Call-ID + local tag + remote tag. An INVITE with no To tag is an
+     * initial request that opens a fresh dialog; when a dialog already exists for that Call-ID (a reused Call-ID
+     * after BYE/termination), the old state must be discarded, never matched.
+     *
+     * <p>A request with a To tag is never "new" here — it is an in-dialog request and is matched (or rejected)
+     * by the tag check, not by replacement.</p>
+     */
+    private static boolean isNewInitialInvite(SIPRequest req, Dialog existing) {
+        if (!Request.INVITE.equals(req.getMethod()) || req.getToTag() != null || !existing.hasEstablishedState()) {
+            return false;
+        }
+        // Do not replace a dialog that is mid-teardown with an unanswered inbound BYE — the SBB still needs
+        // to answer that BYE. A genuinely new call reusing the Call-ID after termination will not have an
+        // unanswered BYE pending on the old dialog.
+        Inbound bye = existing.inbound(Request.BYE);
+        return bye == null || bye.answered();
+    }
+
     /** Record far-leg peer after outbound INVITE (trunk). */
-    public void recordRemotePeer(String callId, InetSocketAddress peer, String transport) {
-        Dialog dialog = dialogs.get(callId);
+    public void recordRemotePeer(String callId, InetSocketAddress peer, String transport) {        Dialog dialog = dialogs.get(callId);
         if (dialog != null && peer != null) {
             dialog.setRemotePeer(peer, transport);
         }
@@ -438,6 +1027,9 @@ public final class DialogRegistry {
         String contactUri = null;
         String method = null;
         SIPRequest lastReq = d.lastRequest();
+        if (lastReq != null && d.legOf(lastReq) == SipLeg.FAR && d.nearRequest() != null) {
+            lastReq = d.nearRequest();
+        }
         if (lastReq != null) {
             method = lastReq.getMethod();
             FromHeader from = (FromHeader) lastReq.getHeader(FromHeader.NAME);
@@ -459,7 +1051,7 @@ public final class DialogRegistry {
         String farFromUri = null;
         String farFromTag = null;
         String farToTag = null;
-        SIPResponse lastResp = d.lastResponse();
+        SIPResponse lastResp = d.farDialogResponse() != null ? d.farDialogResponse() : d.lastResponse();
         if (lastResp != null) {
             ContactHeader rc = (ContactHeader) lastResp.getHeader(ContactHeader.NAME);
             if (rc != null && rc.getAddress() != null) {
@@ -476,6 +1068,9 @@ public final class DialogRegistry {
             }
         }
         String exportToTag = farToTag != null ? farToTag : toTag;
+        // P1-9: the near-leg local tag (our To-tag toward the UA) is exported in its own slot, never overwritten
+        // by the far response To tag. {@code toTag} above is the far-leg remote tag (far's To tag).
+        String nearLocalTag = d.nearLocalTagValue();
         return new PortableDialogMeta(
                 callId,
                 hostOf(peer),
@@ -484,7 +1079,7 @@ public final class DialogRegistry {
                 hostOf(remote),
                 remote != null ? remote.getPort() : 0,
                 d.remoteTransport(),
-                d.cseq(),
+                d.highestCseq(),
                 fromUri,
                 fromTag,
                 toUri,
@@ -493,7 +1088,8 @@ public final class DialogRegistry {
                 remoteContactUri,
                 method != null ? method : Request.INVITE,
                 farFromUri,
-                farFromTag);
+                farFromTag,
+                nearLocalTag);
     }
 
     private static String hostOf(InetSocketAddress addr) {
@@ -527,6 +1123,8 @@ public final class DialogRegistry {
                     meta.remoteTransport() != null ? meta.remoteTransport() : meta.transport());
         }
         dialog.seedCseq(meta.cseq());
+        dialog.seedCseqs(meta.cseq());
+        dialog.seedNearLocalTag(meta.nearLocalTag());
         seedWireFromPortable(dialog, meta);
         return dialog;
     }
@@ -568,7 +1166,10 @@ public final class DialogRegistry {
         String peerHost = meta.peerHost() != null ? meta.peerHost() : "127.0.0.1";
         int peerPort = meta.peerPort() > 0 ? meta.peerPort() : 5060;
         String fromTag = meta.fromTag() != null ? ";tag=" + meta.fromTag() : "";
-        String toTag = meta.toTag() != null ? ";tag=" + meta.toTag() : "";
+        // The near-leg local tag (our To-tag toward the UA, §12.1.1) is the To tag this synthetic near
+        // request carries so SendBye/re-INVITE reverse it back into our From tag; the far remote tag lives
+        // in {@code toTag} and must not leak into the near request's To (P1-9).
+        String toTag = meta.nearLocalTag() != null ? ";tag=" + meta.nearLocalTag() : "";
         String raw = method + " " + contact + " SIP/2.0\r\n"
                 + "Via: SIP/2.0/" + transport + " " + peerHost + ":" + peerPort
                 + ";branch=z9hG4bK-ha-restore\r\n"

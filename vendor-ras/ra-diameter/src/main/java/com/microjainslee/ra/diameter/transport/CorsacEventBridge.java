@@ -87,14 +87,44 @@ public final class CorsacEventBridge {
                     originHost, originRealm, destHost, destRealm, avps, structured);
         }
         long result = 2001L;
-        if (msg instanceof DiameterAnswer ans && ans.getResultCode() != null) {
-            result = ans.getResultCode();
-        } else if (avps.containsKey(EXPERIMENTAL_RESULT_CODE)) {
-            // TS 29.229 / 29.272: 3GPP outcomes travel as Experimental-Result, no Result-Code.
-            result = Long.parseLong(avps.get(EXPERIMENTAL_RESULT_CODE));
+        if (avps.containsKey(268)) {
+            result = Long.parseLong(avps.get(268));
+        } else {
+            Long experimentalResult = cxExperimentalResultCode(wire);
+            if (experimentalResult != null) {
+                // TS 29.229 §6.2, text lines 1167-1170: Cx results use Experimental-Result only.
+                result = experimentalResult;
+            } else if (msg instanceof DiameterAnswer ans && ans.getResultCode() != null) {
+                result = ans.getResultCode();
+            }
         }
         return new DiameterAnswerEvent(sessionId, appId, cmd, result, hbh, ete,
                 originHost, originRealm, avps, structured);
+    }
+
+    /** TS 29.229 §6.2, text lines 1167-1170: vendor-10415 code nested in AVP 297. */
+    private static Long cxExperimentalResultCode(org.jdiameter.api.AvpSet wire) {
+        if (wire == null) {
+            return null;
+        }
+        try {
+            org.jdiameter.api.Avp group = wire.getAvp(297);
+            if (group == null) {
+                return null;
+            }
+            org.jdiameter.api.AvpSet children = group.getGrouped();
+            org.jdiameter.api.Avp vendor = children.getAvp(266);
+            org.jdiameter.api.Avp code = children.getAvp(EXPERIMENTAL_RESULT_CODE);
+            if (vendor == null || code == null) {
+                throw new IllegalArgumentException("Experimental-Result missing Vendor-Id or Experimental-Result-Code");
+            }
+            if (vendor.getUnsigned32() == 10_415L) {
+                return code.getUnsigned32();
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to decode Cx Experimental-Result", e);
+        }
+        return null;
     }
 
     /**

@@ -3,15 +3,19 @@ package com.microjainslee.ra.pfcp;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /** TS 29.244 usage reporting: Usage Report codec, Create URR thresholds, Query URR. */
 class PfcpUsageReportTest {
+
+    private static final HexFormat HEX = HexFormat.of();
 
     @Test
     void usageReportsRoundTripWithUlDlSplitAndTriggerBits() {
@@ -116,5 +120,36 @@ class PfcpUsageReportTest {
         assertThrows(IllegalArgumentException.class, () -> new PfcpUsageReport(1, 0, -1, 0, 0));
         assertThrows(IllegalArgumentException.class, () -> new PfcpUsageReport(1, 0, 0, -1, 0));
         assertThrows(IllegalArgumentException.class, () -> new PfcpUsageReport(1, 0, 0, 0, -1));
+    }
+
+    @Test
+    void updateUrrGoldenOctets() {
+        // §7.5.4.4 (Table 7.5.4.4-1): Update URR (13) carries URR ID (M) then only the IEs
+        // that change: Measurement Method (62), Reporting Triggers (37), Measurement Period
+        // (64), Volume Threshold (31), Time Threshold (32).
+        PfcpIe ie = PfcpIes.updateUrr(7, PfcpIe.MM_VOLUME, PfcpIe.UT_PERIO, 300, 1_000_000L, 3600);
+        assertEquals(PfcpIe.UPDATE_URR, ie.type());
+        assertArrayEquals(HEX.parseHex(
+                "0051000400000007"                  // URR ID (81) = 7
+                + "003e000102"                      // Measurement Method (62) = VOLUME (bit 2)
+                + "002500020100"                    // Reporting Triggers (37): octet 5 PERIO
+                + "004000040000012c"                // Measurement Period (64) = 300 s
+                + "001f00090100000000000f4240"      // Volume Threshold (31): TOVOL + 1 000 000
+                + "0020000400000e10"),              // Time Threshold (32) = 3600 s
+                ie.value());
+    }
+
+    @Test
+    void updateUrrOmitsUnchangedIes() {
+        // §7.5.4.4: IEs that need no change are absent; a null argument leaves them out.
+        PfcpIe ie = PfcpIes.updateUrr(7, PfcpIe.MM_VOLUME, null, null, null, null);
+        List<PfcpIe> c = PfcpIes.children(ie);
+        assertEquals(2, c.size(), "URR ID + Measurement Method only");
+        assertEquals(PfcpIe.URR_ID, c.get(0).type());
+        assertEquals(PfcpIe.MEASUREMENT_METHOD, c.get(1).type());
+        assertNull(PfcpIes.find(c, PfcpIe.REPORTING_TRIGGERS));
+        assertNull(PfcpIes.find(c, PfcpIe.MEASUREMENT_PERIOD));
+        assertNull(PfcpIes.find(c, PfcpIe.VOLUME_THRESHOLD));
+        assertNull(PfcpIes.find(c, PfcpIe.TIME_THRESHOLD));
     }
 }

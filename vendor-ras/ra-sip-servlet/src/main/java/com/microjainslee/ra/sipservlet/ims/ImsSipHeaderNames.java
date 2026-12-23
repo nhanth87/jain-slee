@@ -36,10 +36,28 @@ public final class ImsSipHeaderNames {
     public static final String SECURITY_SERVER = "Security-Server";
     public static final String SECURITY_VERIFY = "Security-Verify";
 
+    /**
+     * RFC 3329 §2.2 / TS 24.229 §5.2.2.1 step 4B: the {@code integrity-protected} parameter of the
+     * Authorization header field (values {@code yes}, {@code no}, {@code ip-assoc-yes},
+     * {@code ip-assoc-pending}). It is a header-field parameter, not a header.
+     */
+    public static final String INTEGRITY_PROTECTED = "integrity-protected";
+
+    /** RFC 3327 Path header (REGISTER carries the P-CSCF's flow token, TS 24.229 §5.2.2.1). */
+    public static final String PATH = "Path";
+
     /** Option tags critical for VoLTE (100rel, precondition, sec-agree). */
     public static final String REQUIRE = "Require";
     public static final String SUPPORTED = "Supported";
     public static final String PROXY_REQUIRE = "Proxy-Require";
+
+    /** RFC 3262 100rel sequencing: RSeq on 1xx, RAck on PRACK. */
+    public static final String RSEQ = "RSeq";
+    public static final String RACK = "RAck";
+
+    /** RFC 4028 session timers — End-to-End / proxy dialog keep-alive. */
+    public static final String SESSION_EXPIRES = "Session-Expires";
+    public static final String MIN_SE = "Min-SE";
 
     /** Elisa lab correlates (ISC → FreeSWITCH dialplan / CDR). */
     public static final String X_ELISA_SIP_CALL_ID = "X-Elisa-Sip-Call-Id";
@@ -72,12 +90,25 @@ public final class ImsSipHeaderNames {
             SECURITY_VERIFY,
             REQUIRE,
             SUPPORTED,
+            SESSION_EXPIRES,
+            MIN_SE,
             PRIVACY,
+            // TS 24.229 §5.1.3.1 / §5.4.3.2: IMS communication service and caller preferences.
+            "P-Preferred-Service",
+            "P-Asserted-Service",
+            "Accept-Contact",
+            "Allow",
+            "Reason",
             X_ELISA_SIP_CALL_ID,
             X_ELISA_ICID,
             X_ELISA_IMPI,
             X_ELISA_IMPU,
-            X_ELISA_CSCF_ROLE
+            X_ELISA_CSCF_ROLE,
+            // Route set by the SBBs (core-constructed, not copied from the UE):
+            // AS + ODi routes on ISC (TS 24.229 §5.4.3.2 step 5a, §5.4.3.4) and the
+            // registered Path on terminating INVITEs (§5.4.3.3 step 10d). Without it
+            // those requests reach the next hop with no Route on the wire (RFC 3261 §20.34).
+            "Route"
             // Proxy-Require intentionally omitted — proxy must 420 if unsatisfied (RFC 3261 §16.3)
     );
 
@@ -106,7 +137,25 @@ public final class ImsSipHeaderNames {
             "Authentication-Info",
             "Service-Route",
             "Path",
-            P_ASSOCIATED_URI
+            P_ASSOCIATED_URI,
+            // TS 24.229 §4.1 NOTE 5: the CSCFs are transparent to what the far end answers.
+            P_ASSERTED_IDENTITY,
+            P_EARLY_MEDIA,
+            P_CHARGING_VECTOR,
+            P_CHARGING_FUNCTION_ADDRESSES,
+            FEATURE_CAPS,
+            PRIVACY,
+            "Allow",
+            "Reason",
+            "Retry-After",
+            "Unsupported",
+            "Warning",
+            // RFC 3262 reliable provisionals + RFC 4028 session timers.
+            RSEQ,
+            REQUIRE,
+            SUPPORTED,
+            SESSION_EXPIRES,
+            MIN_SE
     );
 
     private ImsSipHeaderNames() {

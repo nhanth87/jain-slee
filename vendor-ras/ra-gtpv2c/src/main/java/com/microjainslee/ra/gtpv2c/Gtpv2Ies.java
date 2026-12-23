@@ -174,6 +174,62 @@ public final class Gtpv2Ies {
         return Gtpv2Codec.decodeIes(raw);
     }
 
+    // ── TS 29.274 §8.8 / §8.28 / §8.32 / §8.103 — Delete Bearer Command (66) & Failure Indication (67) ──
+
+    /**
+     * Bearer Flags octet 5, TS 29.274 §8.32 Figure 8.32-1: bit 1 PPC, bit 2 VB (Voice Bearer),
+     * bit 3 Vind (vSRVCC indicator), bit 4 ASI; bits 5-8 are spare and set to zero by the sender.
+     */
+    public static final int BEARER_FLAG_PPC = 0x01;
+    public static final int BEARER_FLAG_VB = 0x02;
+    public static final int BEARER_FLAG_VIND = 0x04;
+    public static final int BEARER_FLAG_ASI = 0x08;
+
+    /** TS 29.274 §8.8 Figure 8.8-1: EPS Bearer ID IE, octet 5 = spare (bits 8-5) | EBI (bits 4-1). */
+    public static Gtpv2Ie ebi(int ebi) {
+        if (ebi < 0 || ebi > 15) {
+            throw new IllegalArgumentException("EBI is 4 bits: " + ebi);
+        }
+        return new Gtpv2Ie(Gtpv2Ie.EBI, 0, new byte[] {(byte) ebi});
+    }
+
+    /** Grouped Bearer Context (IE 93) value = concatenated inner TLVs, TS 29.274 §8.28. */
+    public static byte[] bearerContext(Gtpv2Ie... inner) {
+        Objects.requireNonNull(inner, "inner");
+        if (inner.length == 0) {
+            throw new IllegalArgumentException("Bearer Context needs at least one inner IE");
+        }
+        return Gtpv2Codec.encodeIes(List.of(inner));
+    }
+
+    /** TS 29.274 §8.32 Figure 8.32-1: Bearer Flags IE (octet 5 bits 4-1; spare bits 5-8 stay 0). */
+    public static Gtpv2Ie bearerFlags(int flags) {
+        if ((flags & ~0x0f) != 0) {
+            throw new IllegalArgumentException("Bearer Flags spare bits 5-8 must be 0: 0x"
+                    + Integer.toHexString(flags));
+        }
+        return new Gtpv2Ie(Gtpv2Ie.BEARER_FLAGS, 0, new byte[] {(byte) flags});
+    }
+
+    /**
+     * TS 29.274 §8.103 Figure 8.103-1: RAN/NAS Cause IE. Octet 5 = Protocol Type (bits 8-5,
+     * Table 8.103-0: S1AP=1, EMM=2, ESM=3, Diameter=4, IKEv2=5) | Cause Type (bits 4-1,
+     * Table 8.103-1), octets 6..m = Cause Value.
+     */
+    public static Gtpv2Ie ranNasCause(int protocolType, int causeType, byte[] causeValue) {
+        Objects.requireNonNull(causeValue, "causeValue");
+        if (protocolType < 0 || protocolType > 15) {
+            throw new IllegalArgumentException("Protocol Type is 4 bits: " + protocolType);
+        }
+        if (causeType < 0 || causeType > 15) {
+            throw new IllegalArgumentException("Cause Type is 4 bits: " + causeType);
+        }
+        byte[] out = new byte[1 + causeValue.length];
+        out[0] = (byte) ((protocolType << 4) | causeType);
+        System.arraycopy(causeValue, 0, out, 1, causeValue.length);
+        return new Gtpv2Ie(Gtpv2Ie.RAN_NAS_CAUSE, 0, out);
+    }
+
     /**
      * S1-U F-TEID from grouped Bearer Context. Legacy lab messages that stuffed a
      * bare F-TEID into IE 93 still decode. Falls back to the top-level F-TEID.

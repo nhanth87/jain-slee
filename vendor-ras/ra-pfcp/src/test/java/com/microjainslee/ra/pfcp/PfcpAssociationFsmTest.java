@@ -83,10 +83,16 @@ class PfcpAssociationFsmTest {
                 PfcpNodeId.of(InetAddress.getByName("192.0.2.20")), 200,
                 PfcpIe.CAUSE_REQUEST_ACCEPTED)), UPF);
         assertTrue(ra.peer(UPF).live());
+        // The 200 above arrived in an Association Setup Response, whose Recovery
+        // Timestamp shall be ignored (Table 7.4.4.1-2 NOTE). Peer recovery is
+        // established by the first Heartbeat Response (Table 7.4.2.2-1): no
+        // re-association yet, it only sets the baseline.
+        PfcpMessage hbReq = PfcpCodec.decode(wire.get(wire.size() - 1));
+        ra.receive(PfcpCodec.encode(PfcpMessage.heartbeatResponse(hbReq.sequence(), 200)), UPF);
+        assertEquals(200, ra.peerRecoverySeconds(UPF));
         int before = wire.size();
 
-        // Peer restarted: heartbeat response carries a newer Recovery Time Stamp.
-        PfcpMessage hbReq = PfcpCodec.decode(wire.get(before - 1));
+        // Peer restarted: next heartbeat response carries a newer Recovery Time Stamp.
         ra.receive(PfcpCodec.encode(PfcpMessage.heartbeatResponse(hbReq.sequence(), 300)), UPF);
 
         assertEquals(before + 1, wire.size());

@@ -18,7 +18,7 @@ class PfcpIeCodecTest {
 
         PfcpPdr pdr = new PfcpPdr((short) 1, 500, PfcpIe.INTERFACE_ACCESS,
                 new PfcpFteid(0x01020304, localAddr, 0), ue, 1,
-                List.of(1), List.of(1), false);
+                List.of(1), List.of(1));
         PfcpFar far = new PfcpFar(1, PfcpIe.APPLY_FORW,
                 new PfcpFteid(0x05060708, remoteAddr, 0), 0, null);
         PfcpQer qer = new PfcpQer(1, 3);

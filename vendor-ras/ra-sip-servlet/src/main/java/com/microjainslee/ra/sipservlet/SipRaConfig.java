@@ -1,5 +1,10 @@
 package com.microjainslee.ra.sipservlet;
 
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
 /**
  * Configuration for SIP-Servlet RA.
  * Mutable so it can be populated incrementally at wiring time.
@@ -52,6 +57,18 @@ public final class SipRaConfig {
     private long dialogSweepIntervalSecs = 30;
     /** RFC 3261 §17.2.1: the transaction layer answers a new INVITE with 100 Trying. */
     private boolean autoTrying = true;
+
+    /**
+     * Option tags this deployment understands (RFC 3261 §8.2.2.3 for {@code Require}, §16.3 item 5
+     * for {@code Proxy-Require}). A tag outside this set is answered 420 (Bad Extension) with an
+     * {@code Unsupported} header instead of being delivered as an event. Compared
+     * case-insensitively.
+     */
+    private static final List<String> DEFAULT_UNDERSTOOD_OPTION_TAGS = List.of(
+            "100rel", "early-session", "eventlist", "gruu", "join", "outbound", "path",
+            "precondition", "replaces", "sec-agree", "tdialog", "timer");
+
+    private Set<String> understoodOptionTags = new LinkedHashSet<>(DEFAULT_UNDERSTOOD_OPTION_TAGS);
 
     // ---- accessors ----
 
@@ -149,4 +166,26 @@ public final class SipRaConfig {
     public void setDialogSweepIntervalSecs(long v) { this.dialogSweepIntervalSecs = v; }
     public boolean autoTrying() { return autoTrying; }
     public void setAutoTrying(boolean v) { this.autoTrying = v; }
+
+    public Set<String> understoodOptionTags() { return Set.copyOf(understoodOptionTags); }
+
+    /** Replace the understood option-tag set; {@code null} restores the IMS default. */
+    public void setUnderstoodOptionTags(Set<String> tags) {
+        LinkedHashSet<String> out = new LinkedHashSet<>();
+        if (tags == null) {
+            out.addAll(DEFAULT_UNDERSTOOD_OPTION_TAGS);
+        } else {
+            for (String tag : tags) {
+                if (tag != null && !tag.isBlank()) {
+                    out.add(tag.trim().toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        this.understoodOptionTags = out;
+    }
+
+    /** RFC 3261 §8.2.2.3: does this deployment understand the option tag? */
+    public boolean understandsOptionTag(String tag) {
+        return tag != null && understoodOptionTags.contains(tag.trim().toLowerCase(Locale.ROOT));
+    }
 }

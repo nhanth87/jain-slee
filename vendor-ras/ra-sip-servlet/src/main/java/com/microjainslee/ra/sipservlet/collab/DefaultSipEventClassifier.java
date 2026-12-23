@@ -59,28 +59,43 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
                     extractContact(req), extractViaHeaders(req),
                     extractRecordRoute(req), extractRoute(req),
                     extractBody(req), extractContentType(req),
-                    extractImsHeaders(req));
+                    extractImsHeaders(req), toTag(req));
             case "BYE"    -> new SipByeEvent(callId);
             case "ACK"    -> new SipAckEvent(callId);
             case "CANCEL" -> new SipCancelEvent(callId);
-            case "REGISTER" -> new SipRegisterEvent(callId,
-                    extractFrom(req), extractTo(req),
-                    extractContact(req),
-                    extractExpires(req),
-                    extractAuthorization(req),
-                    extractPath(req),
-                    peerHost(peer),
-                    peerPort(peer),
-                    receivedTransport(req, transport));
+            case "REGISTER" -> {
+                RequestedExpires requested = resolveRegisterExpires(req);
+                yield new SipRegisterEvent(callId,
+                        extractFrom(req), extractTo(req),
+                        extractContact(req),
+                        requested.value(),
+                        extractAuthorization(req),
+                        extractPath(req),
+                        peerHost(peer),
+                        peerPort(peer),
+                        receivedTransport(req, transport),
+                        extractOptionTags(req, RequireHeader.NAME),
+                        extractOptionTags(req, ProxyRequireHeader.NAME),
+                        extractHeaderValues(req, ImsSipHeaderNames.SECURITY_CLIENT),
+                        extractHeaderValues(req, ImsSipHeaderNames.SECURITY_VERIFY),
+                        extractIntegrityProtected(req),
+                        firstHeaderValue(req, ImsSipHeaderNames.P_VISITED_NETWORK_ID),
+                        requested.contactExpires(),
+                        requested.expiresHeader(),
+                        requested.source());
+            }
             case "OPTIONS"  -> new SipOptionsEvent(callId);
             case "SUBSCRIBE" -> new SipSubscribeEvent(callId,
                     extractFrom(req), extractTo(req),
                     extractEventType(req), extractExpires(req),
-                    extractAccept(req));
+                    extractAccept(req),
+                    extractFromTag(req), extractToTag(req),
+                    extractBody(req), extractContentType(req));
             case "NOTIFY" -> new SipNotifyEvent(callId,
                     extractFrom(req), extractTo(req),
                     extractEventType(req), extractSubscriptionState(req),
-                    extractBody(req));
+                    extractBody(req),
+                    extractFromTag(req), extractToTag(req), extractContentType(req));
             case "REFER" -> new SipReferEvent(callId,
                     extractFrom(req), extractTo(req), extractReferTo(req));
             case "MESSAGE" -> new SipMessageEvent(callId,
@@ -92,7 +107,7 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
             case "UPDATE" -> new SipUpdateEvent(callId,
                     extractFrom(req), extractTo(req), extractBody(req));
             case "PRACK"  -> new SipPrackEvent(callId,
-                    extractRackNumber(req), extractRackMethod(req));
+                    extractRackNumber(req), extractRackMethod(req), extractBody(req));
             case "PUBLISH" -> new SipPublishEvent(callId,
                     extractFrom(req), extractEventType(req),
                     extractExpires(req), extractBody(req));
@@ -107,8 +122,20 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
         return new SipResponseEvent(callId,
                 resp.getStatusCode(), resp.getReasonPhrase(),
                 extractBody(resp), extractContentType(resp),
+                extractCseqMethod(resp),
                 extractViaHeaders(resp),
                 extractResponseRelayHeaders(resp));
+    }
+
+    /** CSeq method of the request being answered (RFC 3261 §20.16). */
+    @SuppressWarnings("unchecked")
+    private static String toTag(Request req) {
+        return req.getHeader(javax.sip.header.ToHeader.NAME) instanceof javax.sip.header.ToHeader to ? to.getTag() : null;
+    }
+
+    private String extractCseqMethod(Message msg) {
+        CSeqHeader cseq = (CSeqHeader) msg.getHeader(CSeqHeader.NAME);
+        return cseq != null && cseq.getMethod() != null ? cseq.getMethod() : "INVITE";
     }
 
     // --- Header extraction (all javax.sip.* API, no NIST internals) ---
@@ -128,7 +155,15 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
     @SuppressWarnings("unchecked")
     private String extractContact(Message msg) {
         ContactHeader h = (ContactHeader) msg.getHeader(ContactHeader.NAME);
-        return headerUri(h != null ? h.getAddress() : null);
+        if (h == null) {
+            return "";
+        }
+        // RFC 3261 §10.2.2: the REGISTER-specific Contact value "*" is a wildcard, not a URI.
+        // The stack represents it as a URI without an authority, whose toString() throws.
+        if ("*".equals(stripHeaderName(h.toString(), ContactHeader.NAME))) {
+            return "*";
+        }
+        return headerUri(h.getAddress());
     }
 
     /** URI only (sip:…), never the full {@code From: …} header string. */
@@ -156,7 +191,12 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
     private List<String> extractRecordRoute(Message msg) {
         List<String> result = new ArrayList<>();
         ListIterator it = msg.getHeaders(RecordRouteHeader.NAME);
-        while (it != null && it.hasNext()) result.add(it.next().toString());
+        while (it != null && it.hasNext()) {
+            // JAIN-SIP header toString() includes the name ("Record-Route: <...>"); SBBs copy
+            // these values back into outbound Route/Record-Route headers, where the name
+            // would be prefixed again and fail to parse.
+            result.add(stripHeaderName(it.next().toString(), RecordRouteHeader.NAME));
+        }
         return result;
     }
 
@@ -164,7 +204,9 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
     private List<String> extractRoute(Message msg) {
         List<String> result = new ArrayList<>();
         ListIterator it = msg.getHeaders(RouteHeader.NAME);
-        while (it != null && it.hasNext()) result.add(it.next().toString());
+        while (it != null && it.hasNext()) {
+            result.add(stripHeaderName(it.next().toString(), RouteHeader.NAME));
+        }
         return result;
     }
 
@@ -183,7 +225,9 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
     @SuppressWarnings("unchecked")
     private String extractContentType(Message msg) {
         ContentTypeHeader h = (ContentTypeHeader) msg.getHeader(ContentTypeHeader.NAME);
-        return h != null ? h.toString().trim() : "";
+        // Header body only ("application/sdp"), no "Content-Type:" prefix: SBBs feed the value back
+        // into outbound commands (SendInfo / SendNotify), whose Content-Type builder expects "type/subtype".
+        return h != null ? stripHeaderName(h.toString().trim(), ContentTypeHeader.NAME) : "";
     }
 
     @SuppressWarnings("unchecked")
@@ -196,6 +240,99 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
         return 3600;
     }
 
+    /**
+     * RFC 3261 §10.3 step 7: the requested expiration is the Contact {@code expires} parameter
+     * first, then the {@code Expires} header field, then a locally-configured default. Only the
+     * first Contact is inspected (the event carries one binding); the raw values are kept so a
+     * registrar SBB can still apply its minimum.
+     */
+    private RequestedExpires resolveRegisterExpires(Request req) {
+        Integer contactExpires = null;
+        if (req.getHeader(ContactHeader.NAME) instanceof ContactHeader contact && contact.getExpires() >= 0) {
+            contactExpires = contact.getExpires();
+        }
+        Integer expiresHeader = null;
+        if (req.getHeader(ExpiresHeader.NAME) instanceof ExpiresHeader h) {
+            try { expiresHeader = h.getExpires(); } catch (Exception ignored) { }
+        }
+        if (contactExpires != null) {
+            return new RequestedExpires(contactExpires, contactExpires, expiresHeader,
+                    SipRegisterEvent.EXPIRES_FROM_CONTACT);
+        }
+        if (expiresHeader != null) {
+            return new RequestedExpires(expiresHeader, null, expiresHeader,
+                    SipRegisterEvent.EXPIRES_FROM_HEADER);
+        }
+        return new RequestedExpires(DEFAULT_REGISTER_EXPIRES, null, null,
+                SipRegisterEvent.EXPIRES_FROM_DEFAULT);
+    }
+
+    /** Registrar local default when the UE requested nothing (RFC 3261 §10.3 step 7). */
+    private static final int DEFAULT_REGISTER_EXPIRES = 3600;
+
+    private record RequestedExpires(int value, Integer contactExpires, Integer expiresHeader, String source) {
+    }
+
+    /** Option tags of every {@code Require} / {@code Proxy-Require} header, in message order. */
+    private List<String> extractOptionTags(Message msg, String headerName) {
+        List<String> tags = new ArrayList<>();
+        ListIterator<?> it = msg.getHeaders(headerName);
+        while (it != null && it.hasNext()) {
+            Object h = it.next();
+            String tag = h instanceof RequireHeader r ? r.getOptionTag()
+                    : h instanceof ProxyRequireHeader p ? p.getOptionTag() : null;
+            if (tag != null && !tag.isBlank()) {
+                tags.add(tag.trim());
+            }
+        }
+        return tags;
+    }
+
+    /** Every value of a header, body only (no {@code Name:} prefix), in message order. */
+    private List<String> extractHeaderValues(Message msg, String name) {
+        List<String> values = new ArrayList<>();
+        ListIterator<?> it = msg.getHeaders(name);
+        while (it != null && it.hasNext()) {
+            Object h = it.next();
+            String value = stripHeaderName(h != null ? h.toString() : "", name);
+            if (!value.isEmpty()) {
+                values.add(value);
+            }
+        }
+        return values;
+    }
+
+    private String firstHeaderValue(Message msg, String name) {
+        Header h = msg.getHeader(name);
+        if (h == null) {
+            return null;
+        }
+        String value = stripHeaderName(h.toString(), name);
+        return value.isEmpty() ? null : value;
+    }
+
+    /**
+     * RFC 3329 §2.2: {@code integrity-protected} is a parameter of the Authorization header
+     * field, delivered as received (TS 24.229 §5.2.2.1 step 4B removes / rewrites it).
+     */
+    private String extractIntegrityProtected(Message msg) {
+        Header h = msg.getHeader(AuthorizationHeader.NAME);
+        if (h instanceof javax.sip.header.Parameters parameters) {
+            return parameters.getParameter(ImsSipHeaderNames.INTEGRITY_PROTECTED);
+        }
+        return null;
+    }
+
+    private String extractFromTag(Request req) {
+        FromHeader h = (FromHeader) req.getHeader(FromHeader.NAME);
+        return h != null ? h.getTag() : null;
+    }
+
+    private String extractToTag(Request req) {
+        ToHeader h = (ToHeader) req.getHeader(ToHeader.NAME);
+        return h != null ? h.getTag() : null;
+    }
+
     @SuppressWarnings("unchecked")
     private String extractEventType(Message msg) {
         EventHeader h = (EventHeader) msg.getHeader(EventHeader.NAME);
@@ -205,7 +342,14 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
     private List<String> extractAccept(Message msg) {
         List<String> result = new ArrayList<>();
         ListIterator it = msg.getHeaders("Accept");
-        while (it != null && it.hasNext()) result.add(it.next().toString());
+        while (it != null && it.hasNext()) {
+            // Body only ("application/reginfo+xml"), no "Accept:" prefix: the SBB echoes it into
+            // an outbound SUBSCRIBE Accept header (RFC 6665 §3.1.3).
+            String value = stripHeaderName(it.next().toString(), "Accept");
+            if (!value.isEmpty()) {
+                result.add(value);
+            }
+        }
         return result;
     }
 
@@ -213,7 +357,12 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
     private String extractSubscriptionState(Message msg) {
         SubscriptionStateHeader h =
                 (SubscriptionStateHeader) msg.getHeader(SubscriptionStateHeader.NAME);
-        return h != null ? h.toString() : "terminated";
+        if (h == null) {
+            return "";
+        }
+        // Header body only ("active;expires=600"), no "Subscription-State:" prefix:
+        // the SBB feeds this value back into an outbound NOTIFY (RFC 6665 §4.2.2).
+        return stripHeaderName(h.toString(), SubscriptionStateHeader.NAME);
     }
 
     @SuppressWarnings("unchecked")
@@ -265,7 +414,11 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
     @SuppressWarnings("unchecked")
     private Map<String, String> extractResponseRelayHeaders(Response resp) {
         LinkedHashMap<String, String> out = new LinkedHashMap<>();
-        for (String name : ImsSipHeaderNames.RESPONSE_RELAY) {
+        List<String> names = new ArrayList<>(ImsSipHeaderNames.RESPONSE_RELAY);
+        if ("REGISTER".equals(extractCseqMethod(resp))) {
+            names.add("Contact"); // the bindings, end to end (RFC 3261 §10.3); elsewhere Contact is the hop's own
+        }
+        for (String name : names) {
             ListIterator it = resp.getHeaders(name);
             if (it == null) {
                 continue;
@@ -310,8 +463,8 @@ public final class DefaultSipEventClassifier implements SipEventClassifier {
     }
 
     private String extractPath(Message msg) {
-        Header h = msg.getHeader("Path");
-        return h == null ? null : stripHeaderName(h.toString(), "Path");
+        Header h = msg.getHeader(ImsSipHeaderNames.PATH);
+        return h == null ? null : stripHeaderName(h.toString(), ImsSipHeaderNames.PATH);
     }
 
     @SuppressWarnings("unchecked")

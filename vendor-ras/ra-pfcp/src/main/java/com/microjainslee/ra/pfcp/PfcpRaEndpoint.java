@@ -71,6 +71,10 @@ public final class PfcpRaEndpoint implements RaEndpointPort, RaCommandPort {
     private volatile PfcpNodeId nodeId = PfcpNodeId.of(InetAddress.getLoopbackAddress());
     /** §8.2.65: NTP seconds (epoch 1900). */
     private volatile int recoverySeconds = (int) (System.currentTimeMillis() / 1000L + NTP_UNIX_OFFSET);
+    /** Own CP Function Features (§8.2.58) advertised in Association Setup Requests. */
+    private volatile byte[] cpFeatures;
+    /** Own UP Function Features (§8.2.25) advertised in Association Setup Responses. */
+    private volatile byte[] upFeatures;
     private volatile long heartbeatIntervalMs = PfcpHeartbeatDriver.DEFAULT_INTERVAL_MS;
     private volatile long heartbeatTimeoutMs = PfcpHeartbeatDriver.DEFAULT_TIMEOUT_MS;
     private volatile PfcpHeartbeatDriver heartbeats;
@@ -90,6 +94,16 @@ public final class PfcpRaEndpoint implements RaEndpointPort, RaCommandPort {
     /** Control-plane Recovery Time Stamp (seconds). */
     public void setRecoverySeconds(int recoverySeconds) {
         this.recoverySeconds = recoverySeconds;
+    }
+
+    /** Own CP Function Features (§8.2.58), advertised in Association Setup Requests. */
+    public void setCpFunctionFeatures(byte[] features) {
+        this.cpFeatures = features == null ? null : features.clone();
+    }
+
+    /** Own UP Function Features (§8.2.25), advertised in Association Setup Responses. */
+    public void setUpFunctionFeatures(byte[] features) {
+        this.upFeatures = features == null ? null : features.clone();
     }
 
     /** Configure the heartbeat loop before {@link #activate(RaBootstrapPort)}. */
@@ -270,9 +284,11 @@ public final class PfcpRaEndpoint implements RaEndpointPort, RaCommandPort {
             case HEARTBEAT_REQUEST -> emit(PfcpCodec.encode(
                     PfcpMessage.heartbeatResponse(msg.sequence(), recoverySeconds)), peer);
             case HEARTBEAT_RESPONSE -> onHeartbeatResponse(peer, msg);
-            case ASSOCIATION_SETUP_REQUEST -> emit(PfcpCodec.encode(
-                    PfcpMessage.associationSetupResponse(msg.sequence(), nodeId,
-                            recoverySeconds, PfcpIe.CAUSE_REQUEST_ACCEPTED)), peer);
+            case ASSOCIATION_SETUP_REQUEST -> {
+                rememberPeerIdentity(peer, msg);
+                emit(PfcpCodec.encode(associationSetupResponse(msg.sequence(), nodeId,
+                        recoverySeconds, PfcpIe.CAUSE_REQUEST_ACCEPTED, upFeatures)), peer);
+            }
             case ASSOCIATION_SETUP_RESPONSE -> onAssociationResponse(peer, msg);
             case SESSION_ESTABLISHMENT_RESPONSE -> {
                 rememberUpSeid(msg);
@@ -294,6 +310,25 @@ public final class PfcpRaEndpoint implements RaEndpointPort, RaCommandPort {
                     p == null ? "no-association" : p.evidence);
         }
         return PeerState.up("pfcp:" + peer, "association-setup");
+    }
+
+    /** The peer's Recovery Time Stamp (§8.2.65) from a Heartbeat Response (Table 7.4.2.2-1), or -1
+     *  when unknown. A timestamp received in an Association Setup message is ignored (Table 7.4.4.1-1/-2 NOTEs). */
+    public int peerRecoverySeconds(InetSocketAddress peer) {
+        PfcpPeer p = peers.get(peer.toString());
+        return p == null ? -1 : p.peerRecovery;
+    }
+
+    /** The peer's Function Features (§8.2.25 UP / §8.2.58 CP), or null when not received. */
+    public PfcpFunctionFeatures peerFeatures(InetSocketAddress peer) {
+        PfcpPeer p = peers.get(peer.toString());
+        return p == null ? null : p.features;
+    }
+
+    /** The peer's Node ID (§8.2.38) as advertised in Association Setup, or null when unknown. */
+    public PfcpNodeId peerNodeId(InetSocketAddress peer) {
+        PfcpPeer p = peers.get(peer.toString());
+        return p == null ? null : p.nodeId;
     }
 
     public boolean listening() {
@@ -321,7 +356,17 @@ public final class PfcpRaEndpoint implements RaEndpointPort, RaCommandPort {
     private void associate(InetSocketAddress upf) {
         int s = nextSequence();
         pendingAssoc.put(s, upf);
-        emit(PfcpCodec.encode(PfcpMessage.associationSetupRequest(s, nodeId, recoverySeconds)), upf);
+        emit(PfcpCodec.encode(associationSetupRequest(s, nodeId, recoverySeconds, cpFeatures)), upf);
+    }
+
+    private PfcpMessage associationSetupRequest(int s, PfcpNodeId id, int recovery, byte[] features) {
+        List<PfcpIe> ies = new ArrayList<>();
+        ies.add(PfcpIes.nodeId(id));
+        ies.add(PfcpIes.recoveryTimeStamp(recovery));
+        if (features != null) {
+            ies.add(PfcpIes.cpFunctionFeatures(features));
+        }
+        return new PfcpMessage(PfcpMessageType.ASSOCIATION_SETUP_REQUEST, 0, s, PfcpCodec.encodeIes(ies));
     }
 
     private void reAssociate(InetSocketAddress upf) {
@@ -460,16 +505,45 @@ public final class PfcpRaEndpoint implements RaEndpointPort, RaCommandPort {
         PfcpPeer p = peers.computeIfAbsent(peer.toString(), k -> new PfcpPeer(peer));
         p.associated = true;
         p.evidence = "association-setup";
-        int recovery = msg.recoveryTimeStamp();
-        if (recovery != -1) {
-            p.peerRecovery = recovery;
-        }
+        rememberPeerIdentity(peer, msg);
         pendingAssoc.entrySet().removeIf(e -> e.getValue().equals(peer));
         fire(new PfcpAssociationEvent(peer, true), nodeScoped("pfcp-link"));
         PfcpHeartbeatDriver hb = heartbeats;
         if (hb != null) {
             hb.associate(peer);
         }
+    }
+
+    /**
+     * Store the peer's Node ID and Function Features (CP on a request, UP on a response).
+     * The Recovery Time Stamp in an Association Setup message is NOT stored: TS 29.244
+     * Table 7.4.4.1-1 NOTE ("shall ignore the Recovery Timestamp received in the PFCP
+     * Association Setup Request") and Table 7.4.4.1-2 NOTE (same for the Response).
+     * Peer recovery is taken from the Heartbeat Response only (Table 7.4.2.2-1).
+     */
+    private void rememberPeerIdentity(InetSocketAddress peer, PfcpMessage msg) {
+        PfcpPeer p = peers.computeIfAbsent(peer.toString(), k -> new PfcpPeer(peer));
+        if (msg.nodeId() != null) {
+            p.nodeId = msg.nodeId();
+        }
+        PfcpFunctionFeatures ff = msg.cpFunctionFeatures();
+        if (ff == null) {
+            ff = msg.upFunctionFeatures();
+        }
+        if (ff != null) {
+            p.features = ff;
+        }
+    }
+
+    private PfcpMessage associationSetupResponse(int s, PfcpNodeId id, int recovery, int cause, byte[] features) {
+        List<PfcpIe> ies = new ArrayList<>();
+        ies.add(PfcpIes.nodeId(id));
+        ies.add(PfcpIes.cause(cause));
+        ies.add(PfcpIes.recoveryTimeStamp(recovery));
+        if (features != null) {
+            ies.add(PfcpIes.upFunctionFeatures(features));
+        }
+        return new PfcpMessage(PfcpMessageType.ASSOCIATION_SETUP_RESPONSE, 0, s, PfcpCodec.encodeIes(ies));
     }
 
     private void onHeartbeatResponse(InetSocketAddress peer, PfcpMessage msg) {

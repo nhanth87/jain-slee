@@ -8,6 +8,12 @@ import com.microjainslee.ra.sipservlet.command.SipOutboundCommand;
  */
 @FunctionalInterface
 public interface SipOutboundSender {
-    /** Send the given command via the appropriate transport. */
-    void send(SipOutboundCommand cmd);
+    /**
+     * Send the given command via the appropriate transport.
+     *
+     * @return {@code true} when the command was executed (put on the wire), {@code false} when the RA could
+     *         not execute it and rejected it — the caller surfaces that rejection to the SBB instead of
+     *         silently dropping the command.
+     */
+    boolean send(SipOutboundCommand cmd);
 }

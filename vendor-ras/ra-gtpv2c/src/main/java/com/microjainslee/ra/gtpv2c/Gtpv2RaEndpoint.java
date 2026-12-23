@@ -229,9 +229,11 @@ public final class Gtpv2RaEndpoint implements RaEndpointPort, RaCommandPort {
                                 msg.type(), Integer.toHexString(msg.sequence()));
                     }
                     t3n3.track(send.peer(), msg.sequence(), msg.type(), wire);
-                } else {
+                } else if (msg.type().isResponse()) {
                     cacheResponse(send.peer(), msg.sequence(), procedure(msg.type()), wire);
                 }
+                // Messages without explicit response (Delete Bearer Command 66, Delete Bearer
+                // Failure Indication 67) arm no T3/N3 and cache no replay — just emit.
                 trackOwnership(msg, send.peer());
                 emit(wire, send.peer());
             }

@@ -34,7 +34,9 @@ import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jdiameter.api.Avp;
@@ -62,7 +64,18 @@ public final class CorsacDiameterTransport implements DiameterTransport, Diamete
     private final DiameterRaConfig config;
     private final DiameterTransportCallbacks callbacks;
     private final MessageParser parser = new MessageParser();
+    private final PendingDiameterRequests pendingRequests;
     private final AtomicBoolean started = new AtomicBoolean(false);
+    /**
+     * RFC 6733 section 3 (specs/rfc6733.txt:1985-2007): the Hop-by-Hop Identifier of a request
+     * is unique on a given connection at any given time (normally a monotonically increasing
+     * number whose start value was randomly generated), and the End-to-End Identifier is unique
+     * on each request and locally unique for at least 4 minutes even across reboots. One
+     * randomly seeded monotonic counter per transport (each link is one connection), so answers
+     * copy the identifiers from the request and no two in-flight requests on a link collide.
+     */
+    private final AtomicInteger hopByHopCounter = new AtomicInteger(initialIdentifier());
+    private final AtomicInteger endToEndCounter = new AtomicInteger(initialIdentifier());
 
     private WorkerPool workerPool;
     private DiameterStack stack;
@@ -103,6 +116,21 @@ public final class CorsacDiameterTransport implements DiameterTransport, Diamete
         this.config = Objects.requireNonNull(config);
         this.callbacks = Objects.requireNonNull(callbacks);
         this.resolver = Objects.requireNonNull(resolver);
+        this.pendingRequests = new PendingDiameterRequests(config.requestTimeoutMs());
+    }
+
+    private static int initialIdentifier() {
+        int seed = ThreadLocalRandom.current().nextInt();
+        return seed == 0 ? 1 : seed;
+    }
+
+    private static long nextIdentifier(AtomicInteger counter) {
+        while (true) {
+            int next = counter.incrementAndGet();
+            if (next != 0) {
+                return Integer.toUnsignedLong(next);
+            }
+        }
     }
 
     public void setBootstrap(RaBootstrapPort bootstrap) {
@@ -316,6 +344,7 @@ public final class CorsacDiameterTransport implements DiameterTransport, Diamete
     @Override
     public void stop() {
         started.set(false);
+        pendingRequests.clear();
         java.util.concurrent.ScheduledExecutorService ex = peerRefresher;
         if (ex != null) {
             ex.shutdownNow();
@@ -340,13 +369,30 @@ public final class CorsacDiameterTransport implements DiameterTransport, Diamete
                     cmd.getClass().getSimpleName(), linkId);
             return;
         }
+        IMessage msg = null;
+        long requestHopByHop = 0L;
+        boolean trackedRequest = false;
         try {
-            IMessage msg = toJdiameter(cmd);
+            msg = toJdiameter(cmd);
+            if (cmd instanceof SendDiameterRequest req) {
+                requestHopByHop = msg.getHopByHopIdentifier();
+                trackedRequest = pendingRequests.remember(linkId, requestHopByHop, req.applicationId(),
+                        req.commandCode(), req.sessionId(), System.nanoTime());
+                if (!trackedRequest) {
+                    LOG.warn("[diameter-ra] outbound request not sent — duplicate/full transaction table "
+                                    + "cmd={} peer={} hbh={}",
+                            req.commandCode(), linkId, Long.toUnsignedString(requestHopByHop & 0xffff_ffffL));
+                    return;
+                }
+            }
             ByteBuffer encoded = parser.encodeMessage(msg);
             byte[] bytes = new byte[encoded.remaining()];
             encoded.get(bytes);
             link.sendEncodedMessage(Unpooled.wrappedBuffer(bytes), noop());
         } catch (Exception e) {
+            if (trackedRequest) {
+                pendingRequests.forget(linkId, requestHopByHop);
+            }
             LOG.warn("[diameter-ra] corsac encode/send failed", e);
         }
     }
@@ -373,6 +419,19 @@ public final class CorsacDiameterTransport implements DiameterTransport, Diamete
             LOG.warn("[diameter-ra] {} on {}: no Diameter command definition — not delivered",
                     message.getClass().getName(), linkId);
             return;
+        }
+        if (message instanceof com.mobius.software.telco.protocols.diameter.commands.DiameterAnswer
+                && event instanceof com.microjainslee.ra.diameter.events.DiameterAnswerEvent answer) {
+            Long hopByHop = message.getHopByHopIdentifier();
+            PendingDiameterRequests.Match match = pendingRequests.match(linkId, hopByHop,
+                    answer.applicationId(), answer.commandCode(), answer.sessionId(), System.nanoTime());
+            if (match != PendingDiameterRequests.Match.MATCHED) {
+                LOG.warn("[diameter-ra] discarded uncorrelated answer cmd={} peer={} hbh={} reason={}",
+                        answer.commandCode(), linkId,
+                        hopByHop == null ? "<missing>" : Long.toUnsignedString(hopByHop & 0xffff_ffffL),
+                        match.name().toLowerCase(java.util.Locale.ROOT));
+                return;
+            }
         }
         if (port == null) {
             LOG.warn("[diameter-ra] {} on {}: RA not bound to a SLEE — not delivered",
@@ -525,6 +584,8 @@ public final class CorsacDiameterTransport implements DiameterTransport, Diamete
         if (cmd instanceof SendDiameterRequest req) {
             IMessage msg = parser.createEmptyMessage(req.commandCode(), req.applicationId());
             msg.setRequest(true);
+            msg.setHopByHopIdentifier(nextIdentifier(hopByHopCounter));
+            msg.setEndToEndIdentifier(nextIdentifier(endToEndCounter));
             addAvps(msg, req.sessionId(), java.util.Map.of());
             addOrigin(msg);
             addAvps(msg, null, req.avps());
@@ -538,6 +599,7 @@ public final class CorsacDiameterTransport implements DiameterTransport, Diamete
             return msg;
         }
         if (cmd instanceof SendDiameterAnswer ans) {
+            validateCxAnswer(ans);
             IMessage msg = parser.createEmptyMessage(ans.commandCode(), ans.applicationId());
             msg.setRequest(false);
             msg.setHopByHopIdentifier(ans.hopByHopId());
@@ -547,7 +609,9 @@ public final class CorsacDiameterTransport implements DiameterTransport, Diamete
             addAvps(msg, ans.sessionId(), java.util.Map.of());
             // RFC 6733 §6.2: every answer carries Origin-Host / Origin-Realm (M).
             addOrigin(msg);
-            // 0 is no Diameter result: the outcome travels as Experimental-Result (3GPP apps).
+            // TS 29.229 §6.2 (text lines 1167-1170): Cx results 2001/2002 use
+            // Experimental-Result only; TS 29.228 §6.3.1 (lines 2414-2415) names
+            // Unable-To-Comply and RFC 6733 §7.1 (lines 5239-5242) assigns it base 5012.
             if (ans.resultCode() > 0) {
                 msg.getAvps().addAvp(Avp.RESULT_CODE, ans.resultCode(), true);
             }
@@ -563,6 +627,82 @@ public final class CorsacDiameterTransport implements DiameterTransport, Diamete
             return;
         }
         DiameterAvpEncoder.encode(avps, set);
+    }
+
+    /** Cx codes: TS 29.229 §6.2/§6.4.2; group shape: RFC 6733 §§7.6-7.7, text lines 5402-5423. */
+    private static void validateCxAnswer(SendDiameterAnswer answer) {
+        if (answer.applicationId() != DiameterRaConfig.APP_CX) {
+            return;
+        }
+        if (answer.avps() != null && (answer.avps().containsKey(268)
+                || answer.avps().containsKey(297) || answer.avps().containsKey(298))) {
+            throw new IllegalArgumentException("Cx result AVPs must use the structured Experimental-Result group");
+        }
+        if (answer.avpsStructured() != null
+                && answer.avpsStructured().stream().anyMatch(avp -> avp.code() == 268)) {
+            throw new IllegalArgumentException("Cx Result-Code is supplied by SendDiameterAnswer.resultCode");
+        }
+        Long experimentalCode = cxExperimentalResultCode(answer.avpsStructured());
+        long resultCode = answer.resultCode();
+        boolean cxExperimentalValue = resultCode >= 2002L && resultCode <= 2005L
+                || resultCode >= 5001L && resultCode <= 5011L
+                || answer.commandCode() == 300 && resultCode == 2001L;
+        if (resultCode == 0L) {
+            if (experimentalCode == null || !isCxExperimentalValue(experimentalCode)) {
+                throw new IllegalArgumentException("Cx resultCode=0 requires a valid Experimental-Result");
+            }
+        } else if (cxExperimentalValue && !(resultCode == 5004L && hasFailedAvp(answer))) {
+            // Exception (coordinator, turn 85, P1-55/w43): base 5004 + Failed-AVP is the
+            // RFC 6733 error for an AVP with an unrecognized value: section 7 bullets
+            // (:4946-4948) + section 7.1.5 Permanent Failures (:5176-5180): 5004 MUST
+            // include the offending AVPs within Failed-AVP. TS 29.229 section 6.2.2.4 defines a
+            // different 5004 (roaming-not-allowed) that section 6.2 requires inside
+            // Experimental-Result; the container + Failed-AVP distinguish the two codes.
+            // A bare base 5004 without Failed-AVP stays rejected.
+            throw new IllegalArgumentException("Cx Experimental-Result-Code must not be sent as Result-Code");
+        } else if (experimentalCode != null) {
+            throw new IllegalArgumentException("Cx answer cannot combine Result-Code and Experimental-Result");
+        }
+    }
+
+    /** RFC 6733 section 7.5: Failed-AVP is the base grouped AVP 279 (no vendor). */
+    private static boolean hasFailedAvp(SendDiameterAnswer answer) {
+        return answer.avpsStructured() != null
+                && answer.avpsStructured().stream()
+                        .anyMatch(avp -> avp.code() == 279 && avp.vendorId() == 0L);
+    }
+
+    private static Long cxExperimentalResultCode(List<DiameterAvp> avps) {
+        if (avps == null) {
+            return null;
+        }
+        List<DiameterAvp> groups = avps.stream().filter(avp -> avp.code() == 297).toList();
+        if (groups.isEmpty()) {
+            return null;
+        }
+        if (groups.size() != 1) {
+            throw new IllegalArgumentException("Cx answer must contain at most one Experimental-Result");
+        }
+        DiameterAvp group = groups.getFirst();
+        if (group.type() != DiameterAvp.Type.GROUPED || group.vendorId() != 0L) {
+            throw new IllegalArgumentException("Cx Experimental-Result must be a base grouped AVP");
+        }
+        List<DiameterAvp> vendorIds = group.children().stream().filter(avp -> avp.code() == 266).toList();
+        List<DiameterAvp> resultCodes = group.children().stream().filter(avp -> avp.code() == 298).toList();
+        if (vendorIds.size() != 1 || resultCodes.size() != 1
+                || vendorIds.getFirst().type() != DiameterAvp.Type.UNSIGNED32
+                || vendorIds.getFirst().vendorId() != 0L
+                || vendorIds.getFirst().asUnsigned32() != 10_415L
+                || resultCodes.getFirst().type() != DiameterAvp.Type.UNSIGNED32
+                || resultCodes.getFirst().vendorId() != 0L) {
+            throw new IllegalArgumentException("Cx Experimental-Result must contain Vendor-Id 10415 and code 298");
+        }
+        return resultCodes.getFirst().asUnsigned32();
+    }
+
+    private static boolean isCxExperimentalValue(long resultCode) {
+        return resultCode >= 2001L && resultCode <= 2005L
+                || resultCode >= 5001L && resultCode <= 5011L;
     }
 
     /** Origin-Host / Origin-Realm of this node, unless the caller put its own (RFC 6733 §6.3 / §6.4). */

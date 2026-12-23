@@ -24,7 +24,8 @@ import java.io.Serializable;
 public sealed interface SipOutboundCommand extends OutboundCommand, Serializable
         permits SendInvite, SendRegister, SendBye, SendResponse, SendAck, SendCancel,
                 StartIce, SelectIceCandidate, SendSdpUpdate, SendMediaKeepAlive,
-                SendMessage {
+                SendMessage, SendPrack, SendUpdate, SendInfo, SendReinvite, SendProxyRequest,
+                SendNotify, SendSubscribe {
 
     /** Call-ID identifying the target dialog. */
     String callId();

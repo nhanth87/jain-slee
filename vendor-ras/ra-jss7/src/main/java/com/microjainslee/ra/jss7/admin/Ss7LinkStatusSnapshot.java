@@ -107,9 +107,11 @@ public final class Ss7LinkStatusSnapshot {
         // ADR 0001 P2 — scrapeable failover / sticky-miss / import-fail counters
         if (ra != null) {
             m.put("failoverMetrics", ra.failoverMetrics().snapshot());
+            m.put("endpointFailover", ra.endpointFailoverStatus());
             ra.congestionController().snapshot().writeAdmin(m);
         } else {
             m.put("failoverMetrics", Map.of());
+            m.put("endpointFailover", Map.of());
         }
         return m;
     }

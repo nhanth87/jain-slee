@@ -10,19 +10,13 @@
 
 package com.microjainslee.ra.jss7.cluster;
 
-/**
- * Called when this RA CAS-claims an SCTP {@code ip:port} lease (steady-state or
- * VIP takeover after Infinispan view change). OS-level IP migrate / SCTP rebind
- * is deployment-specific — default RA logging binder is sufficient for unit
- * tests; production plugs Keepalived/cloud VIP or privileged bind here.
- */
-@FunctionalInterface
+/** Link lifecycle, called on the endpoint takeover executor. */
 public interface SctpEndpointBinder {
+    void activate(String endpointKey, long generation) throws Exception;
 
-    /**
-     * @param endpointKey {@code ip:port} just claimed by this node
-     * @param generation  lease generation after successful CAS
-     * @param takeover    {@code true} when reclaiming an orphaned peer endpoint
-     */
-    void onEndpointClaimed(String endpointKey, long generation, boolean takeover);
+    /** Return only once the local endpoint is down. Must also clean up partial activation. */
+    void deactivate(String endpointKey) throws Exception;
+
+    /** Peer-facing readiness, not just local ASP/association start. Called by status readers. */
+    boolean isServing(String endpointKey);
 }

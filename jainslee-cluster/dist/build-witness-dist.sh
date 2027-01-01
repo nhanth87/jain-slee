@@ -58,6 +58,9 @@ mvn -B -ntp dependency:copy "-Dartifact=com.microjainslee:jainslee-core:${VER}" 
 # pinned in jainslee-cluster/pom.xml.
 mvn -B -ntp dependency:copy "-Dartifact=org.apache.logging.log4j:log4j-core:2.26.1" \
   -DoutputDirectory=target/witness-lib >/dev/null
+# run.sh names it as the java.util.logging manager.
+mvn -B -ntp dependency:copy "-Dartifact=org.apache.logging.log4j:log4j-jul:2.26.1" \
+  -DoutputDirectory=target/witness-lib >/dev/null
 
 rm -rf "${DIST_DIR}"
 mkdir -p "${DIST_DIR}/lib" "${DIST_DIR}/configs" "${DIST_DIR}/logs"

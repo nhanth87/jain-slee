@@ -10,6 +10,13 @@
 
 package com.microjainslee.cluster;
 
+import java.io.Serializable;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import org.infinispan.manager.EmbeddedCacheManager;
+import org.infinispan.remoting.transport.Address;
 import org.infinispan.Cache;
 import org.infinispan.configuration.cache.CacheMode;
 
@@ -47,7 +54,69 @@ public final class Ss7DialogClusterCaches {
         this.ownerCache = clusterManager.getCache(Ss7DialogCacheNames.RA_DIALOG_OWNER, mode);
         this.snapshotCache = clusterManager.getCache(Ss7DialogCacheNames.TCAP_DIALOG_SNAPSHOT, mode);
         this.stickyCommandCache = clusterManager.getCache(Ss7DialogCacheNames.RA_STICKY_COMMANDS, stickyMode);
-        this.endpointLeaseCache = clusterManager.getCache(Ss7DialogCacheNames.SCTP_ENDPOINT_LEASE, mode);
+        this.endpointLeaseCache = ensureEndpointLeaseCache(clusterManager);
+    }
+
+    static Cache<String, SctpEndpointLease> ensureEndpointLeaseCache(ClusterManager cm) {
+        Cache<String, SctpEndpointLease> cache = cm.getFencedCache(Ss7DialogCacheNames.SCTP_ENDPOINT_LEASE,
+                cm.isClusterMode() ? CacheMode.REPL_SYNC : CacheMode.LOCAL, new SctpEndpointLeaseMergePolicy());
+        if (cm.isClusterMode()) {
+            var config = cache.getCacheConfiguration().clustering();
+            if (config.cacheMode() != CacheMode.REPL_SYNC || !config.stateTransfer().awaitInitialTransfer()
+                    || config.partitionHandling().whenSplit() != org.infinispan.partitionhandling.PartitionHandling.DENY_READ_WRITES
+                    || !(config.partitionHandling().mergePolicy() instanceof SctpEndpointLeaseMergePolicy)) {
+                throw new IllegalStateException("Incompatible SCTP endpoint lease cache: stop all old members before upgrade");
+            }
+        }
+        return cache;
+    }
+
+    /**
+     * Do a majority of the cache's members, this one included, hold exactly this lease?
+     * A local read alone is not proof after a merge: a replica the merge failed to repair
+     * still names its old owner. Completes as soon as enough members agreed.
+     */
+    public CompletableFuture<Boolean> confirmEndpointLease(SctpEndpointLease lease, long timeoutMs) {
+        var advanced = endpointLeaseCache.getAdvancedCache();
+        CompletableFuture<Boolean> result = new CompletableFuture<>();
+        if (advanced.getDistributionManager() == null) {
+            return CompletableFuture.completedFuture(lease.equals(endpointLeaseCache.get(lease.endpointKey())));
+        }
+        List<Address> members = advanced.getDistributionManager().getCacheTopology().getActualMembers();
+        Address self = advanced.getCacheManager().getAddress();
+        List<Address> others = members.stream().filter(m -> !m.equals(self)).toList();
+        AtomicInteger votes = new AtomicInteger(1);
+        if (votes.get() * 2 > members.size()) {
+            return CompletableFuture.completedFuture(true);
+        }
+        advanced.getCacheManager().executor().filterTargets(others).timeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .submitConsumer(new ReadEndpointLease(lease.endpointKey()), (from, held, error) -> {
+                    if (error == null && lease.equals(held) && votes.incrementAndGet() * 2 > members.size()) {
+                        result.complete(true);
+                    }
+                })
+                .whenComplete((ignored, error) -> result.complete(false));
+        return result;
+    }
+
+    /** Runs on the other members; reads the replica itself, also while the cache denies reads. */
+    static final class ReadEndpointLease implements Function<EmbeddedCacheManager, SctpEndpointLease>, Serializable {
+        private static final long serialVersionUID = 1L;
+        private final String endpoint;
+
+        ReadEndpointLease(String endpoint) {
+            this.endpoint = endpoint;
+        }
+
+        @Override
+        public SctpEndpointLease apply(EmbeddedCacheManager manager) {
+            if (!manager.isRunning(Ss7DialogCacheNames.SCTP_ENDPOINT_LEASE)) {
+                return null;
+            }
+            var entry = manager.<String, SctpEndpointLease>getCache(Ss7DialogCacheNames.SCTP_ENDPOINT_LEASE)
+                    .getAdvancedCache().getDataContainer().peek(endpoint);
+            return entry == null ? null : entry.getValue();
+        }
     }
 
     /**

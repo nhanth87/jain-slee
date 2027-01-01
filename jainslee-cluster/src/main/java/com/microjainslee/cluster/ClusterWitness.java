@@ -77,6 +77,9 @@ public final class ClusterWitness implements AutoCloseable {
                         RaDialogLeaseCaches.DEFAULT_LEASE_TTL_MS));
             }
         }
+        if (!defined.isEmpty()) {
+            Ss7DialogClusterCaches.ensureEndpointLeaseCache(clusterManager);
+        }
         LOG.info("Cluster witness up node={} voting on {} (members={})", clusterManager.getNodeId(), raNames,
                 clusterManager.getCacheManager().getMembers());
         return new ClusterWitness(clusterManager, defined);
@@ -86,7 +89,7 @@ public final class ClusterWitness implements AutoCloseable {
         return clusterManager;
     }
 
-    /** Number of lease caches this witness votes on. */
+    /** Number of named RA dialog lease caches (excludes the shared SCTP cache). */
     public int votedCaches() {
         return leases.size();
     }
@@ -97,6 +100,18 @@ public final class ClusterWitness implements AutoCloseable {
     }
 
     public static void main(String[] args) throws InterruptedException {
+        try {
+            run();
+        } catch (RuntimeException | Error e) {
+            // Cluster threads are not daemons: without an exit a witness that failed to
+            // start would stay as a process that never votes.
+            LOG.fatal("Cluster witness failed to start", e);
+            LogManager.shutdown();
+            Runtime.getRuntime().halt(1);
+        }
+    }
+
+    private static void run() throws InterruptedException {
         String nodeId = System.getProperty(PROP_NODE_ID, "witness-1");
         MicroSleeConfiguration cfg = MicroSleeConfiguration.builder()
                 .clusterEnabled(true)
@@ -106,8 +121,11 @@ public final class ClusterWitness implements AutoCloseable {
                 .build();
         List<String> raNames = Arrays.asList(System.getProperty(PROP_RA_NAMES, "ra-jss7").split(","));
         ClusterWitness witness = start(new ClusterManager(cfg, nodeId), raNames);
+        ClusterWatchdog watchdog = ClusterWatchdog.systemd(nodeId, ClusterWatchdog.clusterAlive(witness.clusterManager()));
+        watchdog.start();                  // READY=1: joined, and every voted cache is defined
         CountDownLatch stopped = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            watchdog.close();
             witness.close();
             stopped.countDown();
         }, "witness-shutdown"));

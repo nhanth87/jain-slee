@@ -2,14 +2,28 @@
 Description=micro-jainslee ClusterWitness (%i) — third vote for active/active lease caches (ADR 0007 D12)
 After=network-online.target
 Wants=network-online.target
+# Never give up: a witness that stays down leaves the pair without a tie-breaker.
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# READY=1 once joined and voting, then WATCHDOG=1 while the process answers its own probe.
+Type=notify
+NotifyAccess=main
+WatchdogSec=20
+# A frozen process never handles the default SIGABRT.
+WatchdogSignal=SIGKILL
+TimeoutStartSec=90
+TimeoutStopSec=15
 # One directory per witness id; run.sh hardcodes configs/ + logs/ under it.
 WorkingDirectory=/opt/microjainslee/witness-%i
 ExecStart=/opt/microjainslee/witness-%i/run.sh
-Restart=on-failure
-RestartSec=5
+Restart=always
+# A JVM stopped by SIGTERM exits with 143.
+SuccessExitStatus=143
+RestartSec=2
+# A starved witness looks dead to the others.
+CPUWeight=1000
+OOMScoreAdjust=-500
 # Tune via EnvironmentFile, never by editing this unit:
 #   MICROJANSLEE_NODE_ID=witness-1
 #   MICROJANSLEE_STACK=tcp

@@ -24,6 +24,7 @@ import org.mobicents.protocols.sctp.fstack.FstackSctpManagementImpl;
 import org.mobicents.protocols.sctp.spi.AdaptiveSendController;
 import org.mobicents.protocols.sctp.spi.SctpCongestionSample;
 import org.restcomm.protocols.ss7.m3ua.As;
+import org.restcomm.protocols.ss7.m3ua.AspFactory;
 import org.restcomm.protocols.ss7.m3ua.impl.M3UAManagementImpl;
 import org.restcomm.protocols.ss7.sccp.RemoteSignalingPointCode;
 import org.restcomm.protocols.ss7.sccp.impl.RemoteSignalingPointCodeImpl;
@@ -33,8 +34,12 @@ import org.restcomm.protocols.ss7.sccp.Router;
 import org.restcomm.protocols.ss7.sccp.SccpResource;
 import org.restcomm.protocols.ss7.sccp.impl.SccpStackImpl;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Bootstraps and owns the full RestComm jSS7 protocol stack for the RA:
@@ -80,6 +85,8 @@ public final class Ss7Stack {
     /** Other nodes' links this node may take over; wired at start, started only on takeover. */
     private final List<StandbyLink> standbyLinks;
     private final java.util.Set<String> activatedStandby = new java.util.HashSet<>();
+    private volatile Map<String, StandbyLink> managedLinks = Map.of();
+    private volatile boolean leasedEndpoints;
 
     private org.restcomm.protocols.ss7.config.Ss7Stack delegate;
     private volatile boolean started;
@@ -320,6 +327,9 @@ public final class Ss7Stack {
      */
     public LinkRestart restartAssociation(String name, int timeoutMs) {
         long t0 = System.nanoTime();
+        if (leasedEndpoints) {
+            return restart(name, "endpoint-lease-managed", t0, false, false, null);
+        }
         if (!started || delegate == null) {
             return restart(name, "stack-not-started", t0, false, false, null);
         }
@@ -387,6 +397,9 @@ public final class Ss7Stack {
      */
     public LinkRestart replaceAssociation(String name, int timeoutMs) {
         long t0 = System.nanoTime();
+        if (leasedEndpoints) {
+            return restart(name, "endpoint-lease-managed", t0, false, false, null);
+        }
         if (!started || delegate == null) {
             return restart(name, "stack-not-started", t0, false, false, null);
         }
@@ -559,14 +572,41 @@ public final class Ss7Stack {
     }
 
     // ── lifecycle ─────────────────────────────────────────────
-    public synchronized void start() throws Exception {
+    public void start() throws Exception { start(false); }
+
+    public synchronized void start(boolean leaseManaged) throws Exception {
         if (started) return;
-        Ss7Config built = fullCfg != null ? fullCfg : toSs7Config(flatCfg);
+        Ss7Config built = resolvedConfig();
+        leasedEndpoints = leaseManaged;
+        List<StandbyLink> deferred = new ArrayList<>();
+        if (leaseManaged) {
+            for (var link : built.sctp().links()) {
+                var servers = built.m3ua().as().stream().filter(as -> as.links().contains(link.name())).toList();
+                if (servers.size() != 1) {
+                    throw new IllegalArgumentException("Lease-managed link must belong to exactly one AS: " + link.name());
+                }
+                deferred.add(new StandbyLink(link, servers.getFirst().name()));
+            }
+            if (deferred.isEmpty()) {
+                throw new IllegalArgumentException("No own SCTP endpoints configured");
+            }
+        }
+        deferred.addAll(standbyLinks);
+        Map<String, StandbyLink> byEndpoint = new LinkedHashMap<>();
+        for (StandbyLink link : deferred) {
+            if (byEndpoint.putIfAbsent(link.endpoint(), link) != null) {
+                throw new IllegalArgumentException("Duplicate lease endpoint: " + link.endpoint());
+            }
+        }
+        managedLinks = Map.copyOf(byEndpoint);
         LOG.info("[ra-jss7] bootstrapping jSS7 stack: {}",
                 fullCfg != null ? "Ss7Config stackName=" + built.stackName() : flatCfg);
-        delegate = Ss7StackBuilder.build(built);
+        delegate = Ss7StackBuilder.build(leaseManaged ? withoutWireLinks(built) : built);
         try {
-            prepareStandbyLinks(delegate, built);
+            prepareStandbyLinks(delegate, deferred);
+            applySccpCongestionPolicy(delegate);
+            declarePeerSubsystem(delegate);
+            wireCongestionAdaptation(delegate);
         } catch (Exception e) {
             // A standby link that cannot be wired would make the takeover fail at the
             // worst moment; refuse to start instead.
@@ -574,9 +614,6 @@ public final class Ss7Stack {
             delegate = null;
             throw e;
         }
-        applySccpCongestionPolicy(delegate);
-        declarePeerSubsystem(delegate);
-        wireCongestionAdaptation(delegate);
         started = true;
         boolean map = built.protocols() != null && Boolean.TRUE.equals(built.protocols().map());
         boolean cap = built.protocols() != null && Boolean.TRUE.equals(built.protocols().cap());
@@ -613,9 +650,7 @@ public final class Ss7Stack {
         for (StandbyLink standby : standbyLinks) {
             String name = standby.link().name();
             try {
-                if (activatedStandby.contains(name)) {
-                    m3ua.stopAsp(standby.aspName());
-                }
+                decommission(standby, sctp, m3ua);
                 m3ua.unassignAspFromAs(standby.applicationServer(), standby.aspName());
                 m3ua.destroyAspFactory(standby.aspName());
                 if (sctp.getAssociations().containsKey(name)) {
@@ -675,16 +710,17 @@ public final class Ss7Stack {
      * @throws Exception when jSS7 refuses to start the server or the ASP
      */
     public synchronized StandbyActivation activateStandbyLink(String endpoint) throws Exception {
+        if (leasedEndpoints) {
+            throw new IllegalStateException("Use the lease-managed endpoint lifecycle");
+        }
+        return activateEndpoint(endpoint);
+    }
+
+    public synchronized StandbyActivation activateEndpoint(String endpoint) throws Exception {
         if (!started || delegate == null) {
             return StandbyActivation.NOT_STARTED;
         }
-        StandbyLink standby = null;
-        for (StandbyLink s : standbyLinks) {
-            if (s.endpoint().equals(endpoint)) {
-                standby = s;
-                break;
-            }
-        }
+        StandbyLink standby = managedLinks.get(endpoint);
         if (standby == null) {
             return StandbyActivation.NO_STANDBY_LINK;
         }
@@ -703,15 +739,87 @@ public final class Ss7Stack {
         return StandbyActivation.ACTIVATED;
     }
 
+    public synchronized void deactivateEndpoint(String endpoint) throws Exception {
+        StandbyLink link = managedLinks.get(endpoint);
+        if (started && link != null) {
+            decommission(link, delegate.sctpManagement(), delegate.m3uaManagement());
+            activatedStandby.remove(link.link().name());
+        }
+    }
+
+    private static void decommission(StandbyLink link, Management sctp, M3UAManagementImpl m3ua) throws Exception {
+        String name = link.link().name();
+        Association assoc = sctp.getAssociation(name);
+        if (assoc.isStarted() || assoc.isUp() || assoc.isConnected()) {
+            // Abort before stopAsp, which can otherwise begin graceful SCTP shutdown.
+            sctp.abortAssociation(name);
+        }
+        var factory = findAspFactory(m3ua, link.aspName());
+        if (factory != null && factory.getStatus()) {
+            m3ua.stopAsp(link.aspName());
+        }
+        if (link.isServer()) {
+            for (var server : sctp.getServers()) {
+                if (link.serverName().equals(server.getName()) && server.isStarted()) {
+                    sctp.stopServer(link.serverName());
+                    break;
+                }
+            }
+        }
+        if (assoc.isStarted() || assoc.isConnected() || assoc.isUp()) {
+            throw new IllegalStateException("SCTP association still up after release: " + name);
+        }
+    }
+
+    public boolean isEndpointServing(String endpoint) {
+        var stack = delegate;
+        var link = managedLinks.get(endpoint);
+        if (!started || stack == null || link == null) {
+            return false;
+        }
+        var factory = findAspFactory(stack.m3uaManagement(), link.aspName());
+        return factory != null && factory.getAssociation() != null && factory.getAssociation().isUp()
+                && factory.getAspList().stream().anyMatch(asp -> {
+                    var state = asp.getState();
+                    return state != null && "ACTIVE".equalsIgnoreCase(state.getName());
+                });
+    }
+
+    private static AspFactory findAspFactory(M3UAManagementImpl m3ua, String name) {
+        return m3ua.getAspfactories().stream().filter(f -> name.equals(f.getName())).findFirst().orElse(null);
+    }
+
+    private static Ss7Config withoutWireLinks(Ss7Config cfg) throws java.io.IOException {
+        String name = cfg.stackName() + "-leased";
+        if (!name.equals(Path.of(name).getFileName().toString())) {
+            throw new IllegalArgumentException("Clustered stackName must be a filename");
+        }
+        // jSS7 reloads generated journals before applying config. Do not replay live endpoints.
+        clearGeneratedJournal("sctp.persist.dir", name + "-sctp_sctp.xml");
+        clearGeneratedJournal("m3ua.persist.dir", name + "-m3ua_m3ua1.xml");
+        var s = cfg.sctp();
+        var m = cfg.m3ua();
+        var sctp = new Ss7Config.Sctp(s.connectDelay(), s.workerThreads(), s.maxInStreams(), s.maxOutStreams(),
+                List.of(), s.backend(), s.mode(), s.dataplane(), s.library(), s.inProcess(), s.sendBuffer(), s.receiveBuffer());
+        var as = m.as().stream().map(a -> new Ss7Config.As(a.name(), a.mode(), a.functionality(), a.ipsp(),
+                a.exchangeType(), a.routingContext(), a.networkAppearance(), a.minAspActiveForLb(), List.of())).toList();
+        var m3ua = new Ss7Config.M3ua(m.heartbeatTime(), m.deliveryThreads(), as, m.routes());
+        return new Ss7Config(name, cfg.protocols(), sctp, m3ua, cfg.sccp(), cfg.tcap(), cfg.services());
+    }
+
+    private static void clearGeneratedJournal(String property, String filename) throws java.io.IOException {
+        Files.deleteIfExists(Path.of(System.getProperty(property, System.getProperty("user.dir")), filename));
+    }
+
     /**
      * Wire every standby link exactly as {@link Ss7StackBuilder} wires a configured one
      * (SCTP server + server association, or client association; ASP created and assigned
      * to its AS) — without starting it. Nothing binds the endpoint until
      * {@link #activateStandbyLink(String)}.
      */
-    private void prepareStandbyLinks(org.restcomm.protocols.ss7.config.Ss7Stack stack, Ss7Config built)
+    private void prepareStandbyLinks(org.restcomm.protocols.ss7.config.Ss7Stack stack, List<StandbyLink> deferred)
             throws Exception {
-        if (standbyLinks.isEmpty()) {
+        if (deferred.isEmpty()) {
             return;
         }
         Management sctp = stack.sctpManagement();
@@ -726,7 +834,7 @@ public final class Ss7Stack {
         for (As as : m3ua.getAppServers()) {
             asNames.add(as.getName());
         }
-        for (StandbyLink standby : standbyLinks) {
+        for (StandbyLink standby : deferred) {
             Ss7Config.Link link = standby.link();
             if (!asNames.contains(standby.applicationServer())) {
                 throw new IllegalStateException("standby link " + link.name() + " joins AS "

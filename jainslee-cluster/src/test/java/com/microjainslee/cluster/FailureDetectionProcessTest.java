@@ -1,0 +1,46 @@
+/*
+ * micro-jainslee 1.1.0
+ *
+ * Dual-licensed: GPLv3 (Section A) OR Commercial License (Section B).
+ * See the LICENSE file at the root of this repository for the full text.
+ *
+ * Copyright (c) 2026 Tran Nhan (nhanth87). All rights reserved.
+ * Contact: nhanth87@gmail.com
+ */
+
+
+package com.microjainslee.cluster;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import org.junit.jupiter.api.Test;
+
+/** Three JVMs and real signals; {@link FdLab#main} measures the same over many runs. */
+class FailureDetectionProcessTest {
+
+    @Test
+    void killedAndFrozenMembersAreReplacedAndAThawedOneStaysFenced() throws Exception {
+        assumeTrue(Files.isExecutable(Path.of("/usr/bin/kill")) || Files.isExecutable(Path.of("/bin/kill")));
+        try (FdLab lab = new FdLab("")) {
+            FdLab.Node a = lab.nodes.get(0);
+            FdLab.Node b = lab.nodes.get(1);
+            b.send("probe");
+            FdLab.Outage kill = lab.outage(a, b, "KILL", "k", 30_000);
+            assertThat(kill.takeover()).as("SIGKILL to takeover").isLessThan(5_000);
+            lab.start(a);
+            lab.awaitFullView(30_000);
+            Thread.sleep(1_000);
+
+            FdLab.Outage stop = lab.outage(a, b, "STOP", "s", 30_000);
+            assertThat(stop.takeover()).as("SIGSTOP to takeover").isLessThan(9_000);
+            long thawed = System.currentTimeMillis();
+            FdLab.Rejoin rejoin = lab.resume(a, "s", 30_000);
+            assertThat(rejoin.zombie()).as("thawed owner still believed in its lease").isLessThan(500);
+            assertThat(a.since(thawed)).noneMatch(e -> e.text().equals("FENCE s open"));
+        }
+    }
+}

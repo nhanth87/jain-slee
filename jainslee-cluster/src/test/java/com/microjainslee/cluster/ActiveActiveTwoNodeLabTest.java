@@ -180,8 +180,10 @@ class ActiveActiveTwoNodeLabTest {
     @Test
     @DisplayName("C: a partitioned owner is fenced out of transmitting; the survivor takes over")
     void partitionFencesTheZombie(@TempDir Path tmp) throws Exception {
-        try (InProcessCluster cluster = new InProcessCluster(tmp, "aa-lab-c", "http-1", "ss7-1")) {
+        try (InProcessCluster cluster = new InProcessCluster(tmp, "aa-lab-c", "http-1", "ss7-1", "witness-1")) {
             RaDialogLeaseCaches zombie = RaDialogLeaseCaches.create(cluster.node(1), "ra-jss7", 1_000L);
+            // A vote counts only in a cache the member has opened, as ClusterWitness does.
+            RaDialogLeaseCaches witness = RaDialogLeaseCaches.create(cluster.node(2), "ra-jss7", 60_000L);
             assertTrue(zombie.tryClaim("gmlc-split"));
             assertTrue(zombie.mayTransmit("gmlc-split"),
                     "while healthy the owner may transmit");
@@ -214,6 +216,26 @@ class ActiveActiveTwoNodeLabTest {
             cluster.heal(1);
             survivor.stop();
             zombie.stop();
+            witness.stop();
+        }
+    }
+
+    /** Without a witness neither half is a majority: both must stop, never both go on. */
+    @Test
+    @DisplayName("C': two nodes without a witness both stop in a split and recover after it")
+    void splitWithoutAWitnessStopsBothSides(@TempDir Path tmp) throws Exception {
+        try (InProcessCluster cluster = new InProcessCluster(tmp, "aa-lab-c2", "ss7-1", "ss7-2")) {
+            RaDialogLeaseCaches one = RaDialogLeaseCaches.create(cluster.node(0), "ra-jss7", 60_000L);
+            RaDialogLeaseCaches two = RaDialogLeaseCaches.create(cluster.node(1), "ra-jss7", 60_000L);
+            assertTrue(two.tryClaim("gmlc-split"));
+            cluster.isolate(1);
+            assertTrue(await(25, () -> !one.available() && !two.available()));
+            assertFalse(one.takeOver("gmlc-split"));
+            assertFalse(two.mayTransmit("gmlc-split"));
+            cluster.heal(1);
+            assertTrue(await(40, () -> one.available() && two.available() && two.mayTransmit("gmlc-split")));
+            one.stop();
+            two.stop();
         }
     }
 

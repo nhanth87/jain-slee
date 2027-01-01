@@ -105,6 +105,49 @@ class RaDialogLeaseFenceTest {
     }
 
     @Test
+    @DisplayName("the fence holds when the witness opens the lease cache before the coordinator does")
+    void witnessFirstDoesNotDisableTheFence() throws Exception {
+        try (InProcessCluster cluster = new InProcessCluster(tempDir.resolve("p6"), "lease-wf-" + System.nanoTime(),
+                "wf-a", "wf-b", "wf-w")) {
+            ClusterWitness.start(cluster.node(2), java.util.List.of(RA));
+            RaDialogLeaseCaches b = RaDialogLeaseCaches.createUnscheduled(cluster.node(1), RA, TTL_MS);
+            RaDialogLeaseCaches a = RaDialogLeaseCaches.createUnscheduled(cluster.node(0), RA, TTL_MS);
+            assertThat(a.tryClaim("gmlc-6")).isTrue();
+
+            cluster.isolate(0);
+            await(() -> cluster.viewSize(1) == 2 && cluster.viewSize(0) == 1, 30);
+            await(() -> !a.available(), 10);
+            assertThat(a.mayTransmit("gmlc-6")).isFalse();
+            await(() -> b.takeOver("gmlc-6"), 20);
+            cluster.heal(0);
+        }
+    }
+
+    /** Infinispan repaired the stale replica after the first merge only. */
+    @Test
+    @DisplayName("every merge repairs the stale owner, also for a lease written since the previous merge")
+    void secondMergeAlsoRepairsTheStaleOwner() throws Exception {
+        try (InProcessCluster cluster = new InProcessCluster(tempDir.resolve("p7"), "lease-2m-" + System.nanoTime(),
+                "m2-a", "m2-b", "m2-w")) {
+            RaDialogLeaseCaches a = RaDialogLeaseCaches.createUnscheduled(cluster.node(0), RA, TTL_MS);
+            RaDialogLeaseCaches b = RaDialogLeaseCaches.createUnscheduled(cluster.node(1), RA, TTL_MS);
+            ClusterWitness.start(cluster.node(2), java.util.List.of(RA));
+            for (int merge = 1; merge <= 3; merge++) {
+                String dialog = "gmlc-7-" + merge;
+                assertThat(a.tryClaim(dialog)).isTrue();       // a write after the previous merge
+                cluster.isolate(0);
+                await(() -> cluster.viewSize(1) == 2 && cluster.viewSize(0) == 1, 30);
+                await(() -> b.takeOver(dialog), 20);
+                cluster.heal(0);
+                await(() -> cluster.viewSize(0) == 3 && a.available() && b.available(), 60);
+                await(() -> "m2-b".equals(a.lookup(dialog).ownerNodeId()), 10);
+                assertThat(a.mayTransmit(dialog)).as("merge " + merge).isFalse();
+                assertThat(b.mayTransmit(dialog)).isTrue();
+            }
+        }
+    }
+
+    @Test
     @DisplayName("two nodes, no witness: a split leaves NO side able to take over (why D12 needs a 3rd member)")
     void twoNodesWithoutWitnessCannotTakeOver() throws Exception {
         try (InProcessCluster cluster = new InProcessCluster(tempDir.resolve("p4"), "lease-2n-" + System.nanoTime(),

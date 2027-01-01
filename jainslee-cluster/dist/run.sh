@@ -52,7 +52,10 @@ fi
 echo "JAVA_HOME=${JAVA_HOME}"
 echo "witness node=${NODE_ID} stack=${STACK} hosts=${HOSTS:-<multicast>} ra-names=${RA_NAMES}"
 
+# sd_notify goes through java.lang.foreign. exec keeps java as systemd's main process.
 exec "${JAVA_HOME}/bin/java" \
+  --enable-native-access=ALL-UNNAMED \
+  ${MICROJANSLEE_JAVA_OPTS:-} \
   -Djava.util.logging.manager=org.apache.logging.log4j.jul.LogManager \
   -Dorg.jboss.logging.provider=log4j2 \
   -Dlog4j2.configurationFile="${SCRIPT_DIR}/configs/log4j2.xml" \

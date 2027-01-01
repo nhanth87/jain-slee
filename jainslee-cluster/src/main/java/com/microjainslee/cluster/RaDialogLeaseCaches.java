@@ -24,6 +24,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.infinispan.Cache;
 import org.infinispan.configuration.cache.CacheMode;
+import org.infinispan.commons.TimeoutException;
 import org.infinispan.partitionhandling.AvailabilityException;
 import org.infinispan.partitionhandling.AvailabilityMode;
 
@@ -222,7 +223,7 @@ public final class RaDialogLeaseCaches {
             }
             claimsRefused.incrementAndGet();
             return false;
-        } catch (AvailabilityException e) {
+        } catch (AvailabilityException | TimeoutException e) {
             claimsRefused.incrementAndGet();
             LOG.warn("[{}] claim of {} refused: lease cache unavailable (partition minority?)", raName, activityId);
             return false;
@@ -324,10 +325,12 @@ public final class RaDialogLeaseCaches {
     /**
      * This node can reach a majority of the lease cache's members. Local state only:
      * Infinispan's partition handling flips it to {@code DEGRADED_MODE} on the
-     * minority side as soon as the view splits.
+     * minority side as soon as the view splits, and a node that was frozen distrusts
+     * itself until a majority confirms it ({@link ClusterManager#isSelfSuspect()}).
      */
     public boolean available() {
-        return cache.getAdvancedCache().getAvailability() == AvailabilityMode.AVAILABLE;
+        return !clusterManager.isSelfSuspect()
+                && cache.getAdvancedCache().getAvailability() == AvailabilityMode.AVAILABLE;
     }
 
     /**
@@ -383,7 +386,7 @@ public final class RaDialogLeaseCaches {
             fenceBlocked.incrementAndGet();
             LOG.warn("[{}] FENCE: not transmitting on {} — lease is {}", raName, activityId, lease);
             return false;
-        } catch (AvailabilityException e) {
+        } catch (AvailabilityException | TimeoutException e) {
             fenceBlocked.incrementAndGet();
             LOG.warn("[{}] FENCE: not transmitting on {} — lease cache unavailable (partition minority)",
                     raName, activityId);
@@ -424,7 +427,7 @@ public final class RaDialogLeaseCaches {
                         raName, activityId, lease.ownerNodeId(), lease.generation(), next.generation());
             }
             return count(won, activityId, lease);
-        } catch (AvailabilityException e) {
+        } catch (AvailabilityException | TimeoutException e) {
             takeoversRefused.incrementAndGet();
             LOG.warn("[{}] takeover of {} refused: lease cache unavailable (partition minority)", raName, activityId);
             return false;
@@ -454,7 +457,7 @@ public final class RaDialogLeaseCaches {
                 return true;
             }
             return false;
-        } catch (AvailabilityException e) {
+        } catch (AvailabilityException | TimeoutException e) {
             return false;
         }
     }
@@ -466,7 +469,7 @@ public final class RaDialogLeaseCaches {
         }
         try {
             return cache.get(activityId);
-        } catch (AvailabilityException e) {
+        } catch (AvailabilityException | TimeoutException e) {
             return null;
         }
     }
@@ -499,7 +502,7 @@ public final class RaDialogLeaseCaches {
             if (current != null && current.stillOwnedBy(localNodeId, bootEpochMs)) {
                 cache.remove(activityId, current);
             }
-        } catch (AvailabilityException e) {
+        } catch (AvailabilityException | TimeoutException e) {
             LOG.debug("[{}] release of {} deferred: lease cache unavailable", raName, activityId);
         }
     }
@@ -595,7 +598,7 @@ public final class RaDialogLeaseCaches {
     private void safely(String what, Runnable task) {
         try {
             task.run();
-        } catch (AvailabilityException e) {
+        } catch (AvailabilityException | TimeoutException e) {
             LOG.debug("[{}] {} skipped: lease cache unavailable", raName, what);
         } catch (RuntimeException e) {
             LOG.warn("[{}] {} failed", raName, what, e);

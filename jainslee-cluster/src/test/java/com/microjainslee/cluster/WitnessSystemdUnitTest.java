@@ -52,8 +52,12 @@ class WitnessSystemdUnitTest {
         assertThat(sections.get("Unit").get("Wants")).contains("network-online.target");
 
         Map<String, String> service = sections.get("Service");
-        assertThat(service.get("Type")).isEqualTo("simple");
-        assertThat(service.get("Restart")).isEqualTo("on-failure");
+        assertThat(service.get("Type")).isEqualTo("notify");
+        assertThat(service.get("Restart")).isEqualTo("always");
+        assertThat(service.get("NotifyAccess")).isEqualTo("main");
+        assertThat(Integer.parseInt(service.get("WatchdogSec"))).isBetween(10, 60);
+        assertThat(service.get("WatchdogSignal")).isEqualTo("SIGKILL");
+        assertThat(sections.get("Unit").get("StartLimitIntervalSec")).isEqualTo("0");
         assertThat(service.get("RestartSec")).matches("\\d+");
         assertThat(service.get("WorkingDirectory")).startsWith("/");
         assertThat(service.get("ExecStart")).startsWith("/").endsWith("run.sh");
@@ -64,7 +68,8 @@ class WitnessSystemdUnitTest {
         // Only known systemd keys; a typo would silently degrade the witness.
         assertThat(service.keySet()).allSatisfy(key ->
                 assertThat(key).isIn("Type", "WorkingDirectory", "ExecStart", "Restart",
-                        "RestartSec", "EnvironmentFile", "Environment", "NoNewPrivileges"));
+                        "RestartSec", "SuccessExitStatus", "NotifyAccess", "WatchdogSec", "WatchdogSignal", "TimeoutStartSec",
+                        "TimeoutStopSec", "CPUWeight", "OOMScoreAdjust", "EnvironmentFile", "Environment", "NoNewPrivileges"));
     }
 
     @Test

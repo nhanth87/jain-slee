@@ -91,7 +91,7 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     private volatile TcapDialogFailoverPort failoverPort;
     private volatile SctpEndpointFailoverCoordinator endpointCoordinator;
     /** Runs standby-link activation off the Infinispan view-change thread; null when unclustered. */
-    private volatile java.util.concurrent.ExecutorService endpointTakeoverExecutor;
+    private volatile java.util.concurrent.ScheduledExecutorService endpointTakeoverExecutor;
     /** JSON path: other nodes' links this node may take over (flat path derives them). */
     private volatile java.util.List<com.microjainslee.ra.jss7.transport.StandbyLink> standbyLinks =
             java.util.List.of();
@@ -245,6 +245,11 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
         return failoverMetrics;
     }
 
+    public java.util.Map<String, Object> endpointFailoverStatus() {
+        SctpEndpointFailoverCoordinator coordinator = endpointCoordinator;
+        return coordinator == null ? java.util.Map.of() : coordinator.status();
+    }
+
     /** RA lifecycle active — **not** peer route-ready; use {@link #isM3uaRouteReady()}. */
     public boolean isActive() { return active.get(); }
 
@@ -295,7 +300,7 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
         if (!active.compareAndSet(false, true)) return;
         try {
             this.stack = ss7Config != null ? new Ss7Stack(ss7Config, standbyLinks) : new Ss7Stack(config);
-            this.stack.start();
+            this.stack.start(clusterManager != null && clusterManager.isClusterMode());
             applyStpTransitProfile(this.stack, this.stpTransitProfile);
             if (ss7Config == null) {
                 // Flat-config path: DESIGN §10.2/P4 guardrail — override traffic mode
@@ -325,6 +330,7 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
             initOwnershipAndStickyBus();
             sweeper.start(idleTimeoutSeconds);
             overloadGuard.start();
+            wireEndpointCoordinator();
             LOG.info("jSS7 RA activated (adapters={}, idleTimeout={}s, fullConfig={}, clustered={})",
                     adapters.size(), idleTimeoutSeconds, ss7Config != null,
                     ownershipTracker != null && ownershipTracker.isClustered());
@@ -378,6 +384,7 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
     }
 
     private void stopAndClearStack() {
+        stopEndpointCoordinator();
         Ss7Stack s = stack;
         stack = null;
         if (s != null) {
@@ -483,7 +490,6 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
             stickyBus = null;
         }
         wireFailoverPort(caches);
-        wireEndpointCoordinator(nodeId, caches);
         wireInboundRouter();
     }
 
@@ -705,69 +711,65 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
         return null;
     }
 
-    private void wireEndpointCoordinator(String nodeId, Ss7DialogClusterCaches caches) {
+    private void wireEndpointCoordinator() {
         Ss7Stack s = stack;
-        if (caches == null || clusterManager == null || s == null) {
-            endpointCoordinator = null;
+        ClusterManager cm = clusterManager;
+        if (cm == null || !cm.isClusterMode()) {
             return;
         }
-        try {
-            List<String> owned = s.ownEndpoints();
-            List<String> endpoints = new java.util.ArrayList<>(owned);
-            for (com.microjainslee.ra.jss7.transport.StandbyLink standby : s.standbyLinks()) {
-                endpoints.add(standby.endpoint());
-            }
-            endpointTakeoverExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "ra-jss7-endpoint-takeover-" + raName);
-                t.setDaemon(true);
-                return t;
-            });
-            SctpEndpointFailoverCoordinator coord = new SctpEndpointFailoverCoordinator(
-                    nodeId, endpoints, owned, caches, clusterManager, this::onSctpEndpointClaimed);
-            coord.start();
-            endpointCoordinator = coord;
-        } catch (RuntimeException e) {
-            LOG.warn("[ra-jss7] SCTP endpoint coordinator not started: {}", e.toString());
-            endpointCoordinator = null;
+        List<String> owned = s.ownEndpoints();
+        List<String> endpoints = new java.util.ArrayList<>(owned);
+        for (var standby : s.standbyLinks()) {
+            endpoints.add(standby.endpoint());
         }
+        long debounceMs = endpointTiming("fence-debounce-ms", 100);
+        endpointTakeoverExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "ra-jss7-endpoint-takeover-" + raName);
+            t.setDaemon(true);
+            return t;
+        });
+        endpointCoordinator = new SctpEndpointFailoverCoordinator(endpoints, owned, dialogCaches, cm,
+                new com.microjainslee.ra.jss7.cluster.SctpEndpointBinder() {
+                    @Override
+                    public void activate(String endpoint, long generation) throws Exception {
+                        switch (s.activateEndpoint(endpoint)) {
+                            case ACTIVATED, ALREADY_ACTIVE -> LOG.info("SCTP endpoint {} enabled generation {}",
+                                    endpoint, generation);
+                            case NO_STANDBY_LINK, NOT_STARTED -> throw new IllegalStateException(
+                                    "SCTP endpoint not wired: " + endpoint);
+                        }
+                    }
+
+                    @Override
+                    public void deactivate(String endpoint) throws Exception { s.deactivateEndpoint(endpoint); }
+
+                    @Override
+                    public boolean isServing(String endpoint) { return s.isEndpointServing(endpoint); }
+                }, endpointTakeoverExecutor, debounceMs,
+                endpointTiming("takeover-grace-ms", SctpEndpointFailoverCoordinator.graceFor(cm.timing(), debounceMs)),
+                Boolean.getBoolean("jainslee.ra.jss7.endpoint.lone-start"));
+        endpointCoordinator.start();
     }
 
-    /**
-     * {@link com.microjainslee.ra.jss7.cluster.SctpEndpointBinder} — called from the
-     * coordinator, on the Infinispan view-change thread for a takeover. The jSS7 bind
-     * and ASP start run on {@link #endpointTakeoverExecutor} so view handling is never
-     * held on a socket operation.
-     */
-    private void onSctpEndpointClaimed(String endpoint, long generation, boolean takeover) {
-        if (!takeover) {
-            LOG.info("[ra-jss7] SCTP endpoint claimed endpoint={} generation={} (own link)", endpoint, generation);
-            return;
-        }
-        java.util.concurrent.ExecutorService executor = endpointTakeoverExecutor;
-        if (executor == null) {
-            return;
-        }
-        executor.execute(() -> activateTakenOverEndpoint(endpoint, generation));
+    private static long endpointTiming(String name, long defaultMs) {
+        String value = System.getProperty("jainslee.ra.jss7.endpoint." + name);
+        return value == null ? defaultMs : Long.parseLong(value);
     }
 
-    private void activateTakenOverEndpoint(String endpoint, long generation) {
-        Ss7Stack s = stack;
-        if (s == null) {
-            return;
-        }
-        try {
-            Ss7Stack.StandbyActivation result = s.activateStandbyLink(endpoint);
-            switch (result) {
-                case ACTIVATED -> LOG.info("[ra-jss7] took over SCTP endpoint {} generation={} — standby link up",
-                        endpoint, generation);
-                case ALREADY_ACTIVE -> LOG.info("[ra-jss7] SCTP endpoint {} generation={} already served here",
-                        endpoint, generation);
-                case NO_STANDBY_LINK -> LOG.error("[ra-jss7] won SCTP endpoint {} generation={} but no standby link "
-                        + "is configured for it — the peer's association to it stays down", endpoint, generation);
-                case NOT_STARTED -> LOG.warn("[ra-jss7] SCTP endpoint {} won while the stack is stopped", endpoint);
+    private void stopEndpointCoordinator() {
+        SctpEndpointFailoverCoordinator coord = endpointCoordinator;
+        endpointCoordinator = null;
+        if (coord != null) {
+            try {
+                coord.stop();
+            } catch (RuntimeException e) {
+                LOG.warn("endpoint coordinator stop failed: {}", e.toString());
             }
-        } catch (Exception e) {
-            LOG.error("[ra-jss7] taking over SCTP endpoint {} generation={} failed", endpoint, generation, e);
+        }
+        var executor = endpointTakeoverExecutor;
+        endpointTakeoverExecutor = null;
+        if (executor != null) {
+            executor.shutdown();
         }
     }
 
@@ -842,20 +844,6 @@ public final class Ss7ResourceAdaptor implements AutoCloseable, Ss7EventPublishe
             } catch (RuntimeException e) {
                 LOG.warn("inbound dialog router stop failed: {}", e.toString());
             }
-        }
-        SctpEndpointFailoverCoordinator coord = endpointCoordinator;
-        endpointCoordinator = null;
-        if (coord != null) {
-            try {
-                coord.stop();
-            } catch (RuntimeException e) {
-                LOG.warn("endpoint coordinator stop failed: {}", e.toString());
-            }
-        }
-        java.util.concurrent.ExecutorService takeoverExecutor = endpointTakeoverExecutor;
-        endpointTakeoverExecutor = null;
-        if (takeoverExecutor != null) {
-            takeoverExecutor.shutdownNow();
         }
         IspnStickyCommandBus bus = stickyBus;
         stickyBus = null;

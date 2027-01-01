@@ -49,3 +49,22 @@ MICROJANSLEE_STACK=tcp
 MICROJANSLEE_INITIAL_HOSTS=ss7-1[7800],ss7-2[7800],witness-1[7800]
 MICROJANSLEE_WITNESS_RA_NAMES=ra-jss7
 ```
+
+The unit is `Type=notify`: it is *active* only once the witness joined and votes, and systemd
+kills and restarts it when it does not answer its own liveness probe for `WatchdogSec` (20 s).
+Losing the majority does not stop the pings: a restart would cost the vote.
+
+## Nodes: `microjainslee-node@.service`
+
+Template for an SS7 node in `/opt/microjainslee/<id>/` with a `run.sh` that `exec`s java with
+`--enable-native-access=ALL-UNNAMED`. The application must start the watchdog when it is up,
+otherwise the unit never becomes ready and is restarted after `TimeoutStartSec`:
+
+```java
+ClusterWatchdog watchdog = ClusterWatchdog.systemd(nodeId, ClusterWatchdog.clusterAlive(clusterManager));
+watchdog.start();      // close() it in the shutdown hook
+```
+
+## Upgrade
+
+Stop all members, upgrade, start the witness, then the nodes.

@@ -28,16 +28,29 @@ public final class SctpEndpointLease implements Serializable {
     private final String ownerNodeId;
     private final long generation;
     private final long updatedAtEpochMs;
+    private final String homeNodeId;
+    private final String ownerMemberId;
+    private final String returnMemberId;
+    private final long revision;
 
     public SctpEndpointLease(
             String endpointKey,
             String ownerNodeId,
             long generation,
             long updatedAtEpochMs) {
+        this(endpointKey, ownerNodeId, generation, updatedAtEpochMs, ownerNodeId, null, null, 0);
+    }
+
+    private SctpEndpointLease(String endpointKey, String ownerNodeId, long generation, long updatedAtEpochMs,
+            String homeNodeId, String ownerMemberId, String returnMemberId, long revision) {
         this.endpointKey = Objects.requireNonNull(endpointKey, "endpointKey");
         this.ownerNodeId = Objects.requireNonNull(ownerNodeId, "ownerNodeId");
         this.generation = generation;
         this.updatedAtEpochMs = updatedAtEpochMs;
+        this.homeNodeId = homeNodeId;
+        this.ownerMemberId = ownerMemberId;
+        this.returnMemberId = returnMemberId;
+        this.revision = revision;
     }
 
     public String endpointKey() {
@@ -57,7 +70,28 @@ public final class SctpEndpointLease implements Serializable {
     }
 
     public SctpEndpointLease withOwner(String newOwnerNodeId, long newGeneration, long updatedAtEpochMs) {
-        return new SctpEndpointLease(endpointKey, newOwnerNodeId, newGeneration, updatedAtEpochMs);
+        return new SctpEndpointLease(endpointKey, newOwnerNodeId, newGeneration, updatedAtEpochMs,
+                homeNodeId(), null, null, 0);
+    }
+
+    public static SctpEndpointLease firstClaim(String endpoint, String node, String member, long now) {
+        return new SctpEndpointLease(endpoint, node, 0, now, node, member, null, 0);
+    }
+
+    public String homeNodeId() { return homeNodeId == null ? ownerNodeId : homeNodeId; }
+    public String ownerMemberId() { return ownerMemberId; }
+    public String returnMemberId() { return returnMemberId; }
+    public long revision() { return revision; }
+    public boolean released() { return "".equals(ownerMemberId); }
+
+    public SctpEndpointLease requestReturn(String member) {
+        return new SctpEndpointLease(endpointKey, ownerNodeId, generation, updatedAtEpochMs,
+                homeNodeId(), ownerMemberId, member, Math.incrementExact(revision));
+    }
+
+    public SctpEndpointLease transferTo(String node, String member, long now) {
+        return new SctpEndpointLease(endpointKey, node, Math.incrementExact(generation), now,
+                homeNodeId(), member, null, 0);
     }
 
     @Override
@@ -70,13 +104,18 @@ public final class SctpEndpointLease implements Serializable {
         }
         return generation == that.generation
                 && updatedAtEpochMs == that.updatedAtEpochMs
+                && revision == that.revision
                 && endpointKey.equals(that.endpointKey)
-                && ownerNodeId.equals(that.ownerNodeId);
+                && ownerNodeId.equals(that.ownerNodeId)
+                && homeNodeId().equals(that.homeNodeId())
+                && Objects.equals(ownerMemberId, that.ownerMemberId)
+                && Objects.equals(returnMemberId, that.returnMemberId);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(endpointKey, ownerNodeId, generation, updatedAtEpochMs);
+        return Objects.hash(endpointKey, ownerNodeId, generation, updatedAtEpochMs, homeNodeId(),
+                ownerMemberId, returnMemberId, revision);
     }
 
     @Override

@@ -22,16 +22,25 @@ import org.infinispan.configuration.cache.Configuration;
 import org.infinispan.configuration.cache.ConfigurationBuilder;
 import org.infinispan.configuration.global.GlobalConfiguration;
 import org.infinispan.configuration.global.GlobalConfigurationBuilder;
+import org.infinispan.factories.GlobalComponentRegistry;
 import org.infinispan.manager.DefaultCacheManager;
 import org.infinispan.manager.EmbeddedCacheManager;
+import org.infinispan.remoting.transport.Address;
+import org.infinispan.remoting.transport.Transport;
+import org.infinispan.remoting.transport.jgroups.JGroupsAddress;
+import org.infinispan.remoting.transport.jgroups.JGroupsTransport;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Production P2.1 — manages an Infinispan {@link EmbeddedCacheManager}
@@ -109,6 +118,8 @@ public class ClusterManager {
     private final boolean clusterMode;
     private final EmbeddedCacheManager cacheManager;
     private final boolean ownsCacheManager;
+    private final ClusterTiming timing = ClusterTiming.fromSystemProperties();
+    private final StallGuard stallGuard;
     private final ConcurrentMap<String, Cache<?, ?>> declaredCaches = new ConcurrentHashMap<>();
 
     /**
@@ -133,6 +144,7 @@ public class ClusterManager {
         this.nodeId = resolveNodeId(configuration, nodeIdOverride);
         this.cacheManager = new DefaultCacheManager(initialConfiguration(), true);
         this.ownsCacheManager = true;
+        this.stallGuard = stallGuard();
         LOG.info("ClusterManager created: nodeId={} clusterMode={} stack={} initialHosts={}",
                 nodeId, clusterMode, configuration.getClusterStack(),
                 configuration.getClusterInitialHosts());
@@ -154,9 +166,11 @@ public class ClusterManager {
                 : nodeId;
         this.clusterMode = clusterMode;
         this.ownsCacheManager = false;
+        this.stallGuard = stallGuard();
         // Only a manager with a transport can host clustered caches (ISPN000343).
         if (clusterMode && manager.getCacheManagerConfiguration().isClustered()) {
             ClusterListenerCaches.defineTemplates(manager);
+            FencedCaches.define(manager, timing);
         }
         LOG.info("ClusterManager adopted existing manager: nodeId={} clusterMode={}",
                 this.nodeId, clusterMode);
@@ -186,21 +200,30 @@ public class ClusterManager {
      * Infinispan via {@code configurationXml}.
      */
     private static String loadTcpPingStack(String initialHosts) {
-        try (InputStream in = ClusterManager.class.getClassLoader()
-                .getResourceAsStream(TCP_PING_STACK)) {
-            if (in == null) {
-                throw new IllegalStateException("Missing JGroups TCPPING stack resource: "
-                        + TCP_PING_STACK);
-            }
-            String xml = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            if (!xml.contains(TCP_PING_INITIAL_HOSTS_TOKEN)) {
-                throw new IllegalStateException("JGroups TCPPING stack missing initial_hosts token: "
-                        + TCP_PING_INITIAL_HOSTS_TOKEN);
-            }
-            return xml.replace(TCP_PING_INITIAL_HOSTS_TOKEN, initialHosts.trim());
-        } catch (IOException e) {
-            throw new IllegalStateException("Could not read JGroups TCPPING stack: " + TCP_PING_STACK, e);
+        String xml = loadStack(TCP_PING_STACK);
+        if (!xml.contains(TCP_PING_INITIAL_HOSTS_TOKEN)) {
+            throw new IllegalStateException("JGroups TCPPING stack missing initial_hosts token: "
+                    + TCP_PING_INITIAL_HOSTS_TOKEN);
         }
+        return xml.replace(TCP_PING_INITIAL_HOSTS_TOKEN, initialHosts.trim());
+    }
+
+    private static String loadStack(String resource) {
+        try (InputStream in = ClusterManager.class.getClassLoader().getResourceAsStream(resource)) {
+            if (in == null) {
+                throw new IllegalStateException("Missing JGroups stack resource: " + resource);
+            }
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not read JGroups stack: " + resource, e);
+        }
+    }
+
+    /** The JGroups stack this configuration runs on, with the {@link ClusterTiming} applied. */
+    static String stackXml(String stack, String initialHosts, ClusterTiming timing) {
+        boolean tcp = "tcp".equalsIgnoreCase(stack);
+        return timing.applyTo(tcp && !isBlank(initialHosts) ? loadTcpPingStack(initialHosts)
+                : loadStack(tcp ? DEFAULT_TCP_STACK : DEFAULT_UDP_STACK));
     }
 
     /**
@@ -213,6 +236,7 @@ public class ClusterManager {
         holder.getGlobalConfigurationBuilder().read(buildGlobalConfiguration());
         if (clusterMode) {
             ClusterListenerCaches.defineTemplates(holder);
+            FencedCaches.define(holder, timing);
         }
         return holder;
     }
@@ -224,29 +248,12 @@ public class ClusterManager {
         global.transport().nodeName(nodeId);
         global.cacheManagerName("micro-jainslee-" + nodeId);
         if (clusterMode) {
-            String stack = configuration.getClusterStack();
-            boolean tcp = "tcp".equalsIgnoreCase(stack);
-            String initialHosts = configuration.getClusterInitialHosts();
-            // JGroups properties (configurationFile/configurationXml,
-            // initial_hosts) are forwarded by the defaultTransport() builder.
-            // For the TCP stack we prefer a TCPPING-based configuration so
-            // clusterInitialHosts() is actually consumed (multicast MPING is
-            // unreliable on containers/VMs). We inline the host list into the
-            // XML and hand it to Infinispan via configurationXml; setting both
-            // configurationFile and configurationXml is ambiguous, so we pick
-            // exactly one.
-            if (tcp && !isBlank(initialHosts)) {
-                global.transport()
-                        .defaultTransport()
-                        .addProperty("configurationXml", loadTcpPingStack(initialHosts));
-            } else {
-                String configFile = tcp ? DEFAULT_TCP_STACK : DEFAULT_UDP_STACK;
-                global.transport()
-                        .defaultTransport()
-                        .addProperty("configurationFile", configFile)
-                        .addProperty("initial_hosts", initialHosts)
-                        .addProperty("jgroups.stack.config", configFile);
-            }
+            // Inlined XML rather than a configurationFile: it carries clusterInitialHosts()
+            // (TCPPING; multicast is unreliable on containers/VMs) and the ClusterTiming.
+            global.transport()
+                    .defaultTransport()
+                    .addProperty("configurationXml", stackXml(configuration.getClusterStack(),
+                            configuration.getClusterInitialHosts(), timing));
             // The JGroups thread pool is shared with the Infinispan
             // remote-command executor; named so it shows up clearly in
             // thread dumps.
@@ -353,6 +360,20 @@ public class ClusterManager {
         return defineCache(name, mode, true, Objects.requireNonNull(mergePolicy, "mergePolicy"));
     }
 
+    static ConfigurationBuilder clustered(CacheMode mode, boolean awaitInitialTransfer,
+            org.infinispan.conflict.EntryMergePolicy<?, ?> mergePolicy, ClusterTiming timing) {
+        ConfigurationBuilder builder = new ConfigurationBuilder();
+        builder.clustering().cacheMode(mode)
+                .remoteTimeout(timing.remoteTimeoutMs(), TimeUnit.MILLISECONDS)
+                .stateTransfer().awaitInitialTransfer(awaitInitialTransfer);
+        if (mergePolicy != null) {
+            builder.clustering().partitionHandling()
+                    .whenSplit(org.infinispan.partitionhandling.PartitionHandling.DENY_READ_WRITES)
+                    .mergePolicy(mergePolicy);
+        }
+        return builder;
+    }
+
     private <K, V> Cache<K, V> defineCache(String name, CacheMode mode, boolean awaitInitialTransfer,
             org.infinispan.conflict.EntryMergePolicy<K, V> mergePolicy) {
         Objects.requireNonNull(name, "cache name is required");
@@ -362,19 +383,9 @@ public class ClusterManager {
         if (cached != null) {
             return cached;
         }
-        ConfigurationBuilder builder = new ConfigurationBuilder();
-        builder.clustering().cacheMode(mode);
-        // Avoid expensive JGroups marshal validation in tests; production
-        // embedders can override this by passing a custom configuration.
-        if (clusterMode && mode.isClustered()) {
-            builder.clustering().stateTransfer().awaitInitialTransfer(awaitInitialTransfer);
-            if (mergePolicy != null) {
-                builder.clustering().partitionHandling()
-                        .whenSplit(org.infinispan.partitionhandling.PartitionHandling.DENY_READ_WRITES)
-                        .mergePolicy(mergePolicy);
-            }
-        }
-        Configuration configuration = builder.build();
+        Configuration configuration = clusterMode && mode.isClustered()
+                ? clustered(mode, awaitInitialTransfer, mergePolicy, timing).build()
+                : new ConfigurationBuilder().clustering().cacheMode(mode).build();
         Configuration predefined = cacheManager.getCacheConfiguration(name);
         if (predefined != null && !predefined.isTemplate()) {
             // Defined at start by ClusterListenerCaches (Infinispan refuses a second
@@ -388,6 +399,9 @@ public class ClusterManager {
             cacheManager.defineConfiguration(name, configuration);
         }
         Cache<K, V> cache = cacheManager.getCache(name);
+        if (mergePolicy != null && configuration.clustering().cacheMode().isClustered()) {
+            FencedCaches.repairEveryMerge(cache);
+        }
         declaredCaches.put(name, cache);
         return cache;
     }
@@ -403,6 +417,74 @@ public class ClusterManager {
     }
 
     /** @return the local node id (effective value, including auto-generated). */
+    private StallGuard stallGuard() {
+        // Half the failure-detection timeout: always before the others can exclude us.
+        return clusterMode ? new StallGuard(cacheManager, nodeId, timing.fdTimeoutMs() / 2) : null;
+    }
+
+    /**
+     * {@code true} from the moment this process runs again after being frozen until a
+     * majority confirmed that it is still a member. Whatever it believes it owns may
+     * belong to another node by then. Cheap enough to be asked per transmit.
+     */
+    public boolean isSelfSuspect() {
+        return stallGuard != null && stallGuard.suspect();
+    }
+
+    /** How often this process was found to have been frozen. */
+    public long stalls() {
+        return stallGuard == null ? 0 : stallGuard.stalls();
+    }
+
+    StallGuard stallGuardForTest() {
+        return stallGuard;
+    }
+
+    /**
+     * Where a member of the current view listens, or {@code null} when unknown. Remember it
+     * while the member is present: {@link #refusesConnections} can then tell a dead
+     * process from a member that is only out of reach.
+     */
+    public InetSocketAddress physicalAddress(Address member) {
+        var transport = GlobalComponentRegistry.componentOf(cacheManager, Transport.class);
+        if (!(transport instanceof JGroupsTransport jgroups) || !(member instanceof JGroupsAddress address)
+                || jgroups.getChannel() == null) {
+            return null;
+        }
+        Object physical = jgroups.getChannel().down(
+                new org.jgroups.Event(org.jgroups.Event.GET_PHYSICAL_ADDRESS, address.getJGroupsAddress()));
+        return physical instanceof org.jgroups.stack.IpAddress ip
+                ? new InetSocketAddress(ip.getIpAddress(), ip.getPort()) : null;
+    }
+
+    /** The JGroups channel is connected to the cluster, whatever its current view is. */
+    public boolean isChannelConnected() {
+        return GlobalComponentRegistry.componentOf(cacheManager, Transport.class) instanceof JGroupsTransport jgroups
+                && jgroups.getChannel() != null && jgroups.getChannel().isConnected();
+    }
+
+    /**
+     * The host answers and nothing listens on the port: that process is gone. Silence and
+     * an accepted connection both mean "may still be running". Blocks up to {@code timeoutMs}.
+     */
+    public static boolean refusesConnections(InetSocketAddress address, int timeoutMs) {
+        if (address == null) {
+            return false;
+        }
+        try (Socket socket = new Socket()) {
+            socket.connect(address, timeoutMs);
+            return false;
+        } catch (ConnectException e) {
+            return String.valueOf(e.getMessage()).contains("refused");
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    public ClusterTiming timing() {
+        return timing;
+    }
+
     public String getNodeId() {
         return nodeId;
     }
@@ -467,6 +549,9 @@ public class ClusterManager {
      * call from {@code finally} blocks; idempotent.
      */
     public void stop() {
+        if (stallGuard != null) {
+            stallGuard.close();
+        }
         try {
             if (ownsCacheManager && cacheManager.getStatus() == ComponentStatus.RUNNING) {
                 cacheManager.stop();

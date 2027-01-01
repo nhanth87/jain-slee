@@ -10,6 +10,7 @@
 
 package com.microjainslee.cluster;
 
+import java.util.Comparator;
 import java.util.List;
 
 import org.infinispan.container.entries.CacheEntry;
@@ -24,27 +25,29 @@ import org.infinispan.conflict.EntryMergePolicy;
  * reads and writes on the minority), so a takeover there bumps the generation
  * and the minority's copy is always older. Choosing by generation, not by
  * "preferred partition", keeps that true even when the preferred side is the
- * one that lost ownership. A removed entry (dialog ended) loses to a live one
- * only if the live one is newer.
+ * one that lost ownership. A missing entry carries no generation or tombstone.
  */
 public final class RaDialogLeaseMergePolicy implements EntryMergePolicy<String, RaDialogLease> {
+    private static final Comparator<RaDialogLease> ORDER = Comparator.nullsFirst(
+            Comparator.comparingLong(RaDialogLease::generation)
+                    .thenComparingLong(RaDialogLease::ownerBootEpochMs)
+                    .thenComparing(RaDialogLease::ownerNodeId)
+                    .thenComparingLong(RaDialogLease::leaseExpiresAtEpochMs)
+                    .thenComparingLong(RaDialogLease::updatedAtEpochMs));
 
     @Override
     public CacheEntry<String, RaDialogLease> merge(CacheEntry<String, RaDialogLease> preferredEntry,
             List<CacheEntry<String, RaDialogLease>> otherEntries) {
-        CacheEntry<String, RaDialogLease> best = preferredEntry;
+        CacheEntry<String, RaDialogLease> best = value(preferredEntry) == null ? null : preferredEntry;
         for (CacheEntry<String, RaDialogLease> candidate : otherEntries) {
-            if (generation(candidate) > generation(best)) {
+            if (ORDER.compare(value(candidate), value(best)) > 0) {
                 best = candidate;
             }
         }
         return best;
     }
 
-    private static long generation(CacheEntry<String, RaDialogLease> entry) {
-        if (entry == null || entry.getValue() == null) {
-            return Long.MIN_VALUE;
-        }
-        return entry.getValue().generation();
+    private static RaDialogLease value(CacheEntry<String, RaDialogLease> entry) {
+        return entry == null ? null : entry.getValue();
     }
 }

@@ -1,0 +1,33 @@
+[Unit]
+Description=micro-jainslee SS7 node (%i)
+After=network-online.target
+Wants=network-online.target
+# Never give up: its endpoints come back only with it.
+StartLimitIntervalSec=0
+
+[Service]
+# READY=1 once up, then WATCHDOG=1 while the process answers its own probe.
+Type=notify
+NotifyAccess=main
+WatchdogSec=20
+# A frozen process never handles the default SIGABRT.
+WatchdogSignal=SIGKILL
+TimeoutStartSec=180
+TimeoutStopSec=30
+# The application must start a ClusterWatchdog once it is up (see dist/README.md);
+# without one this unit never becomes ready and is restarted after TimeoutStartSec.
+# run.sh must exec java (NotifyAccess=main).
+WorkingDirectory=/opt/microjainslee/%i
+ExecStart=/opt/microjainslee/%i/run.sh
+Restart=always
+# A JVM stopped by SIGTERM exits with 143.
+SuccessExitStatus=143
+RestartSec=2
+CPUWeight=500
+OOMScoreAdjust=-500
+EnvironmentFile=-/opt/microjainslee/%i/node.env
+Environment=JAVA_HOME=/usr/lib/jvm/zulu-25
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

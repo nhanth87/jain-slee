@@ -36,8 +36,10 @@ public final class InProcessCluster implements AutoCloseable {
     private final List<ClusterManager> nodes = new ArrayList<>();
     private final List<DefaultCacheManager> managers = new ArrayList<>();
     private final String previousPingDir;
+    private final String clusterName;
 
     public InProcessCluster(Path pingDir, String clusterName, String... nodeIds) throws Exception {
+        this.clusterName = clusterName;
         Files.createDirectories(pingDir);
         this.previousPingDir = System.getProperty("jgroups.file_ping.dir");
         System.setProperty("jgroups.file_ping.dir", pingDir.toString());
@@ -46,19 +48,31 @@ public final class InProcessCluster implements AutoCloseable {
             throw new IllegalStateException("jgroups-tcp-file-ping.xml missing from the test classpath");
         }
         for (String nodeId : nodeIds) {
-            GlobalConfigurationBuilder global = GlobalConfigurationBuilder.defaultClusteredBuilder();
-            global.transport().clusterName(clusterName).nodeName(nodeId)
-                    .addProperty("configurationFile", "jgroups-tcp-file-ping.xml");
-            global.cacheManagerName("inproc-" + nodeId);
-            var allow = global.serialization().marshaller(new JavaSerializationMarshaller()).allowList();
-            for (String regexp : MarshallingAllowList.REGEXPS) {
-                allow.addRegexp(regexp);
-            }
-            DefaultCacheManager manager = new DefaultCacheManager(global.build(), true);
+            DefaultCacheManager manager = create(nodeId);
             managers.add(manager);
             nodes.add(ClusterManager.adopt(manager, nodeId, true));
         }
         awaitView(nodeIds.length, 20);
+    }
+
+    private DefaultCacheManager create(String nodeId) {
+        GlobalConfigurationBuilder global = GlobalConfigurationBuilder.defaultClusteredBuilder();
+        global.transport().clusterName(clusterName).nodeName(nodeId)
+                .addProperty("configurationFile", "jgroups-tcp-file-ping.xml");
+        global.cacheManagerName("inproc-" + nodeId);
+        var allow = global.serialization().marshaller(new JavaSerializationMarshaller()).allowList();
+        for (String regexp : MarshallingAllowList.REGEXPS) {
+            allow.addRegexp(regexp);
+        }
+        return new DefaultCacheManager(global.build(), true);
+    }
+
+    /** A new JGroups incarnation with the same logical node id. Call after kill. */
+    public void restart(int index) {
+        String nodeId = nodes.get(index).getNodeId();
+        DefaultCacheManager manager = create(nodeId);
+        managers.set(index, manager);
+        nodes.set(index, ClusterManager.adopt(manager, nodeId, true));
     }
 
     public ClusterManager node(int index) {

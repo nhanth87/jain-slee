@@ -23,6 +23,21 @@ for the 300 s idle timeout after the dialog had ended. Measured on the cluster l
 completes 93.9% with the rest refused, not timed out, and the recorded failover at
 5000 TPS completes 92.3% (was 0.04%). ADR 0007 §5.
 
+### High availability — 2027-01-01 (ADR 0007 §6)
+
+**Upgrade: stop every member first.** A cluster that mixes this version with an older one is
+refused. **A witness is now required** for two nodes: without one both stop in a split and
+after a crash of either.
+
+- **Two owners after the second merge.** A node that was cut off or frozen could keep its old
+  dialog and endpoint leases as valid (an Infinispan 15.2.6 defect, worked around).
+- **Partition fence silently off** when a member other than the coordinator opened a lease
+  cache first.
+- **SCTP endpoints are fenced.** A node without a majority closes its links; another opens them
+  after a grace, and only on a lease a majority confirms.
+- **A frozen node is replaced in about 4.5 s** (was 48 s) and fences itself when it resumes.
+- **Watchdog** for the witness, and `ClusterWatchdog` + `microjainslee-node@.service` for nodes.
+
 ### Fixed
 
 - **`ra-jss7`: a dialog's session ends when the stack releases the dialog.** A dialog the

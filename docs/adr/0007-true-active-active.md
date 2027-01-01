@@ -910,3 +910,53 @@ Left open:
 
 - A real STP decides by its own SCTP and M3UA timers when to stop using a link; ours only
   controls our side. The case "process frozen, kernel still acknowledges" was not run.
+
+## 6. Addendum 2027-01-01 — fencing, failure detection, watchdog
+
+### 6.1 Defects found and fixed
+
+| Defect | Effect | Fix |
+|---|---|---|
+| `sctp-endpoint-lease` was a plain cache | In a split both sides could take the other's endpoint | Fenced cache; a node without a majority closes its links, the other side waits a grace before it opens them |
+| The coordinator chooses partition handling from **its own** configuration of a cache. If another member opened a fenced cache first, `DENY_READ_WRITES` was silently off | An isolated node stayed AVAILABLE. Dialog leases too | `FencedCaches`: defined on every member before it joins |
+| Infinispan 15.2.6 does not stop its write tracking after a merge without a rebalance, and then drops the next merge's repair of any key written since, without an error | From the second merge on, a node that had been cut off or frozen kept its old lease as AVAILABLE: two owners. Dialog leases too | `FencedCaches.repairEveryMerge`; and a link opens only after a majority confirmed the same lease |
+| Conflict resolution costs one round trip per segment (256) | Takeover waited 2–3 s more when the coordinator was the node lost | One segment for the endpoint lease cache |
+| `FD_ALL3` default timeout 40 s | A frozen node was replaced after 48 s, synchronous callers waited 15 s | `ClusterTiming`: 3 s timeout, 0.5 s interval, 1 s verification |
+| A thawed node trusted its old view | It could transmit for up to 5 s (49 s before the new timing) | `StallGuard`: fenced from the first instruction after the gap until a majority confirms it |
+| No watchdog | A hung witness was never restarted | `ClusterWatchdog`, `Type=notify`, `WatchdogSec`, `Restart=always` |
+
+### 6.2 Measured
+
+Real processes and kernel SCTP with a jSS7 MSC at 300 TPS, one 4-core host, three rounds.
+The partition is a packet filter on the cluster traffic of ss7-1; its SCTP path stays up.
+
+| Event | Result |
+|---|---|
+| SIGKILL | endpoint served by the other node after 2.04–2.06 s |
+| Cluster partition | ss7-1 closed its link after 4.4–5.0 s, ss7-2 served it after 6.4–8.9 s, never tried earlier; its own link was not touched |
+| Frozen 12 s, then resumed | ss7-1 closed its link 0.27–0.28 s after it resumed |
+| SIGTERM | 1.03–1.04 s |
+
+Lease layer, three JVMs: SIGKILL to takeover median 1.5 s (max 1.6), SIGSTOP 4.5 s (max 4.6;
+was 48.6 s), a thawed owner believed in its lease for at most 4 ms (was 49 s). 60 s with 16
+spinning threads on 4 cores: no suspicion, no view change. Witness under systemd
+(`systemd-run --user`, `WatchdogSec=6`): frozen with SIGSTOP, voting again after 12.4 s.
+
+### 6.3 Limits
+
+- **The witness is mandatory.** Two nodes alone both stop in a split *and* after a crash of
+  one of them; before, the survivor sometimes went on, because the fence was off. A node
+  that cold-starts alone opens nothing (`-Djainslee.ra.jss7.endpoint.lone-start=true`
+  overrides it, at your own risk).
+- A frozen process cannot close its sockets and its kernel keeps them. On one host the
+  other node cannot bind until the process resumes or the watchdog kills it. On two hosts
+  nothing fences the frozen host itself (no STONITH).
+- Not run on separate hosts. Moving the endpoint's IP address between hosts is not done by
+  this code and not tested.
+- Throughput was compared with the previous code only at 500 TPS (CPU per dialog -7% to +9%,
+  within noise). At 1000 TPS and above the shared 4-core host was saturated with either version;
+  repeat the §5.2 runs on a dedicated host.
+- A firewall that REJECTs the cluster port looks like a dead process and skips the grace.
+- `StallGuard` does not see a virtual machine whose clocks stop with it.
+- A client that was connecting to the frozen node can need its own connect timeout (30 s
+  in the jSS7 client) before it comes back.

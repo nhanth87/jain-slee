@@ -68,7 +68,26 @@ Rendered diagrams (Graphviz, generated from the `.dot` next to this file —
 | `ra-jss7-sticky-cmd` | `DIST_SYNC` | P1 sticky outbound commands |
 | `slee-timer-deadlines` | `REPL_SYNC` | absolute timer deadlines, firing guarded by the dialog lease |
 | `map-app-correlation` | `REPL_SYNC` | app correlation id → OTID (multi-step MAP rehydrate) |
-| `sctp-endpoint-lease` | `REPL_SYNC` | n-n endpoint / VIP fence |
+| `sctp-endpoint-lease` | `REPL_SYNC` + `DENY_READ_WRITES` | n-n endpoint / VIP fence |
+
+Fenced caches are defined in `FencedCaches` on every member before it joins; a new one
+belongs there, or its partition handling can be silently off (ADR 0007 §6.1).
+
+## Timing
+
+| System property | Default | Meaning |
+|---|---|---|
+| `microjainslee.cluster.fd-timeout-ms` | 3000 | silence before a member is suspected |
+| `microjainslee.cluster.fd-interval-ms` | 500 | heartbeat interval |
+| `microjainslee.cluster.fd-verify-ms` | 1000 | second check before exclusion |
+| `microjainslee.cluster.merge-min-ms` / `merge-max-ms` | 1000 / 3000 | how fast a healed split merges |
+| `microjainslee.cluster.remote-timeout-ms` | 7500 | synchronous write timeout; must exceed detection |
+| `jainslee.ra.jss7.endpoint.fence-debounce-ms` | 100 | no majority for this long: close the links |
+| `jainslee.ra.jss7.endpoint.takeover-grace-ms` | computed (1600) | wait before opening a cut-off owner's link |
+| `jainslee.ra.jss7.endpoint.lone-start` | false | let a node that never saw another one serve |
+
+Use the same values on all members. A stop-the-world pause above half of `fd-timeout-ms`
+fences the node until a majority confirms it.
 
 ## Node symmetry (D11) checklist
 
@@ -76,6 +95,6 @@ Rendered diagrams (Graphviz, generated from the `.dot` next to this file —
 2. Disjoint OTID ranges (`dialogIdRangeStart/End`); cluster mode refuses to start without one.
 3. `channel: "sctp"` everywhere — never TCP.
 4. Separate SCCP stack per node (`registerSccpListener` collides on SSN).
-5. Witness on a third host — two members cannot form a majority.
+5. Witness on a third host — two members cannot form a majority: without it both nodes stop in a split and after a crash.
 6. Client retries with the same `activityId`.
 7. NTP on all hosts.

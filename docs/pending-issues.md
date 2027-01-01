@@ -1,6 +1,6 @@
 # Pending issues — active/active (ADR 0007)
 
-- **Updated:** 2026-09-30
+- **Updated:** 2027-01-01
 - **Source:** [ADR 0007](adr/0007-true-active-active.md) · lab script
   [active-active-two-node.md](lab/active-active-two-node.md)
 - **State:** P0–P2 (correctness) implemented and tested in-process on real
@@ -14,7 +14,9 @@ Priority: **P1** blocks an active/active claim · **P2** needed for production �
 | # | Pri | Issue | Why it matters | Where / next step |
 |---|-----|-------|----------------|-------------------|
 | 1 | P1 | **Lab P6 not run** | Everything is proven in one JVM only. Prove-the-artifact law: no claim without a packaged dist, restarted processes, live logs, pcap | Run scenarios A → B → D/E/F → G/H → C/C2 per the lab script, witness on a third host; fill the *Result log* |
-| 2 | P1 | **Witness deployment not packaged** | `ClusterWitness` exists but there is no `dist/` entry / `run.sh` / systemd unit for it | Add a witness dist (cluster module + log4j2 only), JDK 25 guard in `run.sh` |
+| 16 | P1 | **Failover between two hosts not run** | ADR 0007 §6 was measured on one host: real SCTP and real partitions, but no address moves between machines | Two hosts + witness: kill, freeze, partition, and who moves the endpoint address |
+| 17 | P2 | **No fencing of a frozen host** | Its kernel keeps the SCTP association until the watchdog kills the process | Run nodes under `microjainslee-node@.service`; enable M3UA heartbeat on every link |
+| 18 | P2 | **No rolling upgrade across this change** | Fenced caches differ from older members; a mixed cluster is refused | Stop all members, upgrade, start |
 | 3 | P2 | **App correlation lost on takeover** | The MAP helpers' `appDialogId ↔ OTID` maps and MAP dialog state (M5: `origReference`, `destReference`, ERI, ext container) are node-local. After takeover the survivor publishes on the OTID, not the app id | Snapshot the correlation id with the TCAP snapshot; rebuild MAP dialog state for multi-step flows (ATI / sendRoamingNumber). Until then: single-op flows only, client retries with its `activityId` |
 | 4 | P2 | **Timer deadlines not replicated (D6)** | A T-timer armed on a dead node dies with it. Node id and unique per-SBB timer ids are fixed; replication is not | Replicate absolute deadlines; fire guarded by the dialog lease (D6) |
 | 5 | P2 | **Performance not measured (P4)** | Every D7 throughput target is a projection. JMH benchmarks are `@Ignore`d | Separate `jainslee-bench` module (JMH), record baseline in lab §7 first |

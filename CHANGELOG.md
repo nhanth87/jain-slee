@@ -65,6 +65,15 @@ after a crash of either.
   `MicroSleeConfiguration.toBuilder()`.
 - README: all flags in one place.
 
+### A node that was frozen waits for its leases — 2027-01-02 (ADR 0007 §6)
+
+- **Fixed:** a frozen node that the others had replaced opened its fence as soon as it was back
+  in the view, up to 1 s before its copy of the leases was repaired. In that time it could send
+  for a dialog that already had a new owner. The fence now opens only when a majority has the
+  same state of the lease caches and no repair is running.
+- The confirmation message changed: run the same build on every member, witness included. A node
+  that gets no answer it can read stays fenced after a stall.
+
 ### Profiles shared by the cluster — 2027-01-02 (ADR 0008)
 
 - **`sharedProfiles(true)`** (Quarkus `shared-profiles`): an SBB on any node reads and changes

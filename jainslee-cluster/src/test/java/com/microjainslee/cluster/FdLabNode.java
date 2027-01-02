@@ -58,6 +58,7 @@ final class FdLabNode {
 
     public static void main(String[] args) throws Exception {
         String node = System.getProperty("lab.node");
+        StallGuard.beatMs = Long.getLong("lab.beat", StallGuard.beatMs);
         ClusterManager cm = new ClusterManager(MicroSleeConfiguration.builder()
                 .clusterEnabled(true)
                 .clusterStack("tcp")

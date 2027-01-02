@@ -924,6 +924,7 @@ Left open:
 | Conflict resolution costs one round trip per segment (256) | Takeover waited 2–3 s more when the coordinator was the node lost | One segment for the endpoint lease cache |
 | `FD_ALL3` default timeout 40 s | A frozen node was replaced after 48 s, synchronous callers waited 15 s | `ClusterTiming`: 3 s timeout, 0.5 s interval, 1 s verification |
 | A thawed node trusted its old view | It could transmit for up to 5 s (49 s before the new timing) | `StallGuard`: fenced from the first instruction after the gap until a majority confirms it |
+| `StallGuard` opened the fence once the majority saw the node in its view again. The leases are repaired after that (found 2027-01-02 by a test that failed once) | The old lease was valid again for up to 1 s (969 ms) after the rejoin: two owners. With a confirmation every 2 ms: 16 of 16 rejoins | The majority must also have the same topology of every fenced cache, with no repair running: 0 of 16 |
 | No watchdog | A hung witness was never restarted | `ClusterWatchdog`, `Type=notify`, `WatchdogSec`, `Restart=always` |
 
 ### 6.2 Measured

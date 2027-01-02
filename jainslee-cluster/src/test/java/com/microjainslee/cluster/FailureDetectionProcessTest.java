@@ -40,7 +40,35 @@ class FailureDetectionProcessTest {
             long thawed = System.currentTimeMillis();
             FdLab.Rejoin rejoin = lab.resume(a, "s", 30_000);
             assertThat(rejoin.zombie()).as("thawed owner still believed in its lease").isLessThan(500);
+            Thread.sleep(2_000);
             assertThat(a.since(thawed)).noneMatch(e -> e.text().equals("FENCE s open"));
+        }
+    }
+
+    /** Back in the view, but the leases it lost are not repaired yet: it must not trust them. */
+    @Test
+    void theFenceStaysClosedUntilTheLeasesAreRepaired() throws Exception {
+        assumeTrue(Files.isExecutable(Path.of("/usr/bin/kill")) || Files.isExecutable(Path.of("/bin/kill")));
+        try (FdLab lab = new FdLab("", "-Dlab.beat=2")) {
+            FdLab.Node a = lab.nodes.get(0);
+            for (int i = 0; i < 2; i++) {
+                String key = "r" + i;
+                lab.outage(a, lab.nodes.get(1), "STOP", key, 30_000);
+                long thawed = System.currentTimeMillis();
+                lab.resume(a, key, 30_000);
+                Thread.sleep(2_000);
+                assertThat(a.since(thawed)).noneMatch(e -> e.text().equals("FENCE " + key + " open"));
+            }
+
+            // Frozen for less than the failure detection: nobody took over, it goes on.
+            long asked = System.currentTimeMillis();
+            a.send("hold short");
+            a.await(asked, 10_000, t -> t.equals("HOLD short true"), "claim after a rejoin");
+            long frozen = lab.signal(a, "STOP");
+            Thread.sleep(2_000);
+            lab.signal(a, "CONT");
+            a.await(frozen, 5_000, t -> t.equals("FENCE short closed"), "fence");
+            a.await(frozen, 5_000, t -> t.equals("FENCE short open"), "fence lifted");
         }
     }
 }

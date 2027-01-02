@@ -12,7 +12,9 @@
 package com.microjainslee.cluster;
 
 import java.io.Serializable;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -23,16 +25,21 @@ import java.util.function.Function;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.infinispan.Cache;
 import org.infinispan.manager.EmbeddedCacheManager;
+import org.infinispan.partitionhandling.PartitionHandling;
 import org.infinispan.remoting.transport.Address;
 import org.infinispan.remoting.transport.jgroups.JGroupsAddress;
+import org.infinispan.topology.CacheTopology;
 import org.jgroups.util.UUID;
 
 /**
  * A process that was frozen (SIGSTOP, a long GC or swap stall) wakes up with the view and
  * the leases it had before, while the others may have excluded it and taken over. This
  * guard makes it distrust itself from the first instruction after such a gap until a
- * majority of its view confirms that it is still a member.
+ * majority of its view confirms that it is still a member <em>and</em> has the same state of
+ * the fenced caches. Being back in the view is not enough: the leases that others took over
+ * meanwhile are repaired here only after that, up to a second later.
  *
  * <p>{@link #suspect()} reads two volatiles and the monotonic clock; it is called per
  * transmit. It does not depend on the guard's own thread having run since the wake-up.
@@ -41,8 +48,10 @@ import org.jgroups.util.UUID;
 final class StallGuard implements AutoCloseable {
 
     private static final Logger LOG = LogManager.getLogger(StallGuard.class);
-    private static final long BEAT_MS = 100;
+    /** Tests shorten it, so that a confirmation meets every moment of a rejoin. */
+    static long beatMs = 100;
     private static final long CONFIRM_TIMEOUT_MS = 500;
+    private static final int REPAIRING = -1;
 
     private final EmbeddedCacheManager manager;
     private final long limitNanos;
@@ -62,7 +71,7 @@ final class StallGuard implements AutoCloseable {
             t.setPriority(Thread.MAX_PRIORITY);
             return t;
         });
-        executor.scheduleWithFixedDelay(this::beat, BEAT_MS, BEAT_MS, TimeUnit.MILLISECONDS);
+        executor.scheduleWithFixedDelay(this::beat, beatMs, beatMs, TimeUnit.MILLISECONDS);
     }
 
     boolean suspect() {
@@ -122,8 +131,8 @@ final class StallGuard implements AutoCloseable {
         boolean sent = false;
         try {
             manager.executor().filterTargets(others).timeout(CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                    .submitConsumer(new IsMember(id(self)), (from, member, error) -> {
-                        if (error == null && Boolean.TRUE.equals(member)) {
+                    .submitConsumer(new IsMember(id(self)), (from, topologies, error) -> {
+                        if (error == null && topologies != null && upToDate(topologies)) {
                             confirmed(votes.incrementAndGet(), view.size(), asked);
                         }
                     })
@@ -140,8 +149,40 @@ final class StallGuard implements AutoCloseable {
     private void confirmed(int votes, int members, long asked) {
         if (suspect && votes * 2 > members && asked == epoch) {
             suspect = false;
-            LOG.info("Membership confirmed by {} of {} members after a stall", votes, members);
+            LOG.info("Membership and leases confirmed by {} of {} members after a stall", votes, members);
         }
+    }
+
+    /**
+     * An exclusion, a merge and the repair after it each give a cache a new topology. Equal
+     * ones, with no repair running, mean that this replica missed nothing.
+     */
+    private boolean upToDate(Map<String, Integer> theirs) {
+        for (Map.Entry<String, Integer> mine : topologies(manager).entrySet()) {
+            Integer other = theirs.get(mine.getKey());
+            if (mine.getValue() == REPAIRING || other != null && !other.equals(mine.getValue())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Topology id of each running fenced cache, {@link #REPAIRING} while data moves. */
+    private static HashMap<String, Integer> topologies(EmbeddedCacheManager manager) {
+        HashMap<String, Integer> all = new HashMap<>();
+        for (String name : manager.getCacheNames()) {
+            Cache<?, ?> cache = manager.isRunning(name) ? manager.getCache(name, false) : null;
+            if (cache == null || !cache.getStatus().allowInvocations()
+                    || !cache.getCacheConfiguration().clustering().cacheMode().isClustered()
+                    || cache.getCacheConfiguration().clustering().partitionHandling().whenSplit()
+                            != PartitionHandling.DENY_READ_WRITES) {
+                continue;
+            }
+            CacheTopology topology = cache.getAdvancedCache().getDistributionManager().getCacheTopology();
+            all.put(name, topology.getPhase() == CacheTopology.Phase.NO_REBALANCE
+                    ? topology.getTopologyId() : REPAIRING);
+        }
+        return all;
     }
 
     static String id(Address address) {
@@ -154,9 +195,12 @@ final class StallGuard implements AutoCloseable {
         executor.shutdownNow();
     }
 
-    /** Runs on the other members: is this incarnation in your view? */
-    static final class IsMember implements Function<EmbeddedCacheManager, Boolean>, Serializable {
-        private static final long serialVersionUID = 1L;
+    /**
+     * Runs on the other members: the state of their fenced caches, {@code null} when this
+     * incarnation is not in their view.
+     */
+    static final class IsMember implements Function<EmbeddedCacheManager, HashMap<String, Integer>>, Serializable {
+        private static final long serialVersionUID = 2L;
         private final String member;
 
         IsMember(String member) {
@@ -164,9 +208,9 @@ final class StallGuard implements AutoCloseable {
         }
 
         @Override
-        public Boolean apply(EmbeddedCacheManager manager) {
+        public HashMap<String, Integer> apply(EmbeddedCacheManager manager) {
             List<Address> view = manager.getMembers();
-            return view != null && view.stream().anyMatch(a -> member.equals(id(a)));
+            return view != null && view.stream().anyMatch(a -> member.equals(id(a))) ? topologies(manager) : null;
         }
     }
 }

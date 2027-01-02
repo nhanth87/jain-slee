@@ -42,7 +42,7 @@ curl -s -X POST 'http://127.0.0.1:8082/api/ussd/begin-callback?callbackUrl=http:
   -d '{"msisdn":"251911000001","ussdString":"*123#"}'
 ```
 
-**Endpoints:** `POST /api/ussd/begin-callback`, `POST /api/ussd/begin`, `GET /api/ussd/sessions/{id}`, `GET /health`
+**Endpoints:** `POST /api/ussd/begin-callback`, `POST /api/ussd/begin` (answer 202; the menu arrives at the callback URL)
 
 ---
 

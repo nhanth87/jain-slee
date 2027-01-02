@@ -4,6 +4,7 @@
 
 package com.example.sipgateway.bootstrap;
 
+import com.example.sipgateway.profile.RegistrationProfile;
 import com.example.sipgateway.sbbs.IceNegotiationSbb;
 import com.example.sipgateway.sbbs.ProxySbb;
 import com.example.sipgateway.sbbs.RegistrationSbb;
@@ -70,6 +71,7 @@ public final class SipGatewayBootstrap {
             container.start();
         }
         wireTelemetry();
+        container.getProfileFacility().createProfileTable(RegistrationProfile.TABLE_NAME, RegistrationProfile.class);
         registerSbbTypes();
         bindInitialEventSelector();
         wireSipRa();

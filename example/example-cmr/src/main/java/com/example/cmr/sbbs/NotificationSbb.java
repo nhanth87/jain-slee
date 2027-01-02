@@ -4,17 +4,17 @@
 package com.example.cmr.sbbs;
 
 import com.example.cmr.events.article.ArticlePublishedEvent;
+import com.example.cmr.profile.CmrProfiles;
 
 import com.microjainslee.api.ActivityContextInterface;
 import com.microjainslee.api.Sbb;
+import com.microjainslee.api.SbbContext;
 import com.microjainslee.api.SleeEvent;
 import com.microjainslee.api.SleeEventHandler;
 import com.microjainslee.api.annotations.SbbAnnotation;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Downstream reactor to {@link ArticlePublishedEvent} — the fan-out leg of the
@@ -27,19 +27,19 @@ public final class NotificationSbb implements Sbb, SleeEventHandler {
 
     private static final Logger LOG = LogManager.getLogger(NotificationSbb.class);
 
-    private static final AtomicLong PUBLISHED = new AtomicLong();
+    private volatile SbbContext context;
+
+    @Override
+    public void setSbbContext(SbbContext context) {
+        this.context = context;
+    }
 
     @Override
     public void onEvent(SleeEvent event, ActivityContextInterface aci) {
         if (event instanceof ArticlePublishedEvent e) {
-            long total = PUBLISHED.incrementAndGet();
+            long total = CmrProfiles.articlePublished(context.getProfileFacility());
             LOG.info("[notify] published '{}' (/news/{}) by {} — total published {}",
                     e.title(), e.slug(), e.initiator(), total);
         }
-    }
-
-    /** Total published-notifications observed — surfaced on the dashboard. */
-    public static long publishedCount() {
-        return PUBLISHED.get();
     }
 }

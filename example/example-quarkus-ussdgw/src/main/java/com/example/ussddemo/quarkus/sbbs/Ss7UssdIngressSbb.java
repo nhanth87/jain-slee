@@ -10,6 +10,7 @@ import com.example.ussddemo.quarkus.events.GrpcMenuResponseEvent;
 import com.example.ussddemo.quarkus.events.UssdResponseEvent;
 import com.microjainslee.api.ActivityContextInterface;
 import com.microjainslee.api.ChildRelation;
+import com.microjainslee.api.NullActivity;
 import com.microjainslee.api.SbbLocalObject;
 import com.microjainslee.api.SleeEvent;
 import com.microjainslee.api.SleeEventHandler;
@@ -19,7 +20,6 @@ import com.microjainslee.api.annotations.InitialEventSelect;
 import com.microjainslee.api.annotations.SbbAnnotation;
 import com.microjainslee.core.CmpBackedSbb;
 import com.microjainslee.core.MicroSleeContainer;
-import com.microjainslee.core.SbbLifecycleManager;
 import com.microjainslee.core.SimpleSbbLocalObject;
 import com.microjainslee.core.ies.InitialEventSelectCondition;
 import com.microjainslee.core.ies.InitialEventSelectResult;
@@ -124,7 +124,6 @@ public abstract class Ss7UssdIngressSbb extends CmpBackedSbb implements SleeEven
             SbbLocalObject grpcLo = grpcChildren.create();
             grpcLo.setPriority(5);
             container.attach(getSessionId(), grpcLo);
-            waitForActivation((SimpleSbbLocalObject) grpcLo);
             ((GrpcClientSbb) ((SimpleSbbLocalObject) grpcLo).getSbb()).bindSelf(grpcLo);
         } catch (Exception e) {
             LOG.error("Failed to create GrpcClientSbb child for session={}", getSessionId(), e);
@@ -139,7 +138,8 @@ public abstract class Ss7UssdIngressSbb extends CmpBackedSbb implements SleeEven
     private void onGrpcResponse(GrpcMenuResponseEvent event, ActivityContextInterface aci) {
         cancelSessionTimer();
         String ussdText = "USSD menu for session " + getSessionId()
-                + " (tier " + getMenuTier() + "):\n" + event.getMenuText();
+                + " (tier " + getMenuTier() + "):\n"
+                + (event.getMenuText() != null ? event.getMenuText() : "The menu is not available now.");
         LOG.info("[SS7-ingress] MAP response ready session={}", getSessionId());
         container.routeEvent(
                 new UssdResponseEvent(getSessionId(), ussdText), aci);
@@ -149,20 +149,15 @@ public abstract class Ss7UssdIngressSbb extends CmpBackedSbb implements SleeEven
         if (event.getSbbLocalObject() != self) return;
         LOG.warn("[SS7-ingress] session timeout session={}", getSessionId());
         container.releaseEntity("Ss7UssdIngress/" + getSessionId());
-        container.releaseEntity("HttpServer/" + getSessionId());
+        if (aci.getActivity() instanceof NullActivity call) {
+            call.endActivity();
+        }
     }
 
     private void cancelSessionTimer() {
         if (sessionTimerId >= 0L) {
             container.getTimerPort().cancelTimer(sessionTimerId);
             sessionTimerId = -1L;
-        }
-    }
-
-    private static void waitForActivation(SimpleSbbLocalObject lo) throws InterruptedException {
-        for (int i = 0; i < 50; i++) {
-            if (lo.getEntityState().getLifecycleState() == SbbLifecycleManager.State.READY) return;
-            Thread.sleep(10L);
         }
     }
 

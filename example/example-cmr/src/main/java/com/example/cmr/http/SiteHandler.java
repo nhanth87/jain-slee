@@ -12,14 +12,14 @@ import com.example.cmr.model.Article;
 import com.example.cmr.model.ArticleStatus;
 import com.example.cmr.model.Category;
 import com.example.cmr.model.MediaFile;
+import com.example.cmr.profile.CmrProfiles;
 import com.example.cmr.ports.ArticleRepository;
 import com.example.cmr.ports.AuthPort;
 import com.example.cmr.ports.MediaRepository;
 import com.example.cmr.ports.StoragePort;
-import com.example.cmr.sbbs.NotificationSbb;
-import com.example.cmr.sbbs.UserSessionSbb;
 import com.example.cmr.web.Templates;
 
+import com.microjainslee.api.ProfileFacility;
 import com.microjainslee.api.SleeEvent;
 import com.microjainslee.ra.httpserver.events.HttpUpload;
 import com.microjainslee.ra.httpserver.events.HttpWebRequestEvent;
@@ -72,11 +72,12 @@ public final class SiteHandler {
     private final MediaRepository media;
     private final StoragePort storage;
     private final AuthPort auth;
+    private final ProfileFacility profiles;
     private final Consumer<SleeEvent> sink;
 
     public SiteHandler(String siteName, String sessionCookie, long sessionTtlSeconds,
                        List<Category> categories, ArticleRepository articles, MediaRepository media,
-                       StoragePort storage, AuthPort auth, Consumer<SleeEvent> sink) {
+                       StoragePort storage, AuthPort auth, ProfileFacility profiles, Consumer<SleeEvent> sink) {
         this.siteName = siteName;
         this.sessionCookie = sessionCookie;
         this.sessionTtlSeconds = sessionTtlSeconds;
@@ -85,6 +86,7 @@ public final class SiteHandler {
         this.media = media;
         this.storage = storage;
         this.auth = auth;
+        this.profiles = profiles;
         this.sink = sink;
         this.categoryNames = categories.stream()
                 .collect(Collectors.toMap(Category::slug, Category::name, (a, b) -> a, LinkedHashMap::new));
@@ -197,8 +199,8 @@ public final class SiteHandler {
         String tiles = tile(String.valueOf(all.size()), "Tổng bài")
                 + tile(String.valueOf(published), "Đã xuất bản")
                 + tile(String.valueOf(media.count()), "Media")
-                + tile(String.valueOf(NotificationSbb.publishedCount()), "Notify (SBB)")
-                + tile(String.valueOf(UserSessionSbb.activeSessions()), "Phiên đăng nhập");
+                + tile(String.valueOf(CmrProfiles.publishedCount(profiles)), "Notify (SBB)")
+                + tile(String.valueOf(CmrProfiles.activeSessions(profiles)), "Phiên đăng nhập");
 
         StringBuilder rows = new StringBuilder();
         for (Article a : all) {

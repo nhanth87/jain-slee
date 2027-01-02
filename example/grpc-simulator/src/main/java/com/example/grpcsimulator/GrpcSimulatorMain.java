@@ -19,7 +19,7 @@ public final class GrpcSimulatorMain {
 
     private GrpcSimulatorMain() {}
 
-    public static void main(String[] args) throws java.io.IOException {
+    public static void main(String[] args) throws java.io.IOException, InterruptedException {
         int port = parsePort(args);
         GrpcSimulatorServer server = GrpcSimulatorServer.builder().port(port).build();
         server.start();
@@ -28,6 +28,7 @@ public final class GrpcSimulatorMain {
             server.close();
         }, "grpc-simulator-shutdown"));
         LOG.info("grpc-simulator: gRPC h2c listening on :{}", server.port());
+        server.awaitTermination();
     }
 
     private static int parsePort(String[] args) {

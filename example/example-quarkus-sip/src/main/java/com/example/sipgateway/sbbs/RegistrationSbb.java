@@ -1,8 +1,10 @@
 package com.example.sipgateway.sbbs;
 
+import com.example.sipgateway.profile.RegistrationProfile;
 import com.microjainslee.api.ActivityContextInterface;
 import com.microjainslee.api.RaCommandPort;
 import com.microjainslee.api.Sbb;
+import com.microjainslee.api.SbbContext;
 import com.microjainslee.api.SleeEvent;
 import com.microjainslee.api.SleeEventHandler;
 import com.microjainslee.api.annotations.InjectRa;
@@ -12,26 +14,25 @@ import com.microjainslee.ra.sipservlet.events.SipRegisterEvent;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 
 /**
  * SIP Registrar SBB — RFC 3261 REGISTER handler.
- * <p>Stores AoR → Contact bindings in-memory. Sends 200 OK responses
+ * <p>Keeps the AoR → Contact bindings in {@link RegistrationProfile}. Sends 200 OK responses
  * via {@code @InjectRa}. Fires {@link RegistrationUpdatedEvent}
  * for downstream consumers (e.g., presence, push notifications).
  */
 public class RegistrationSbb implements Sbb, SleeEventHandler {
 
     private static final Logger LOG = LogManager.getLogger(RegistrationSbb.class);
-    private final ConcurrentMap<String, List<String>> registrations = new ConcurrentHashMap<>();
+
+    private volatile SbbContext context;
 
     @InjectRa(name = "sip-servlet-ra")
     private volatile RaCommandPort sipRa;
 
     public RegistrationSbb() { /* no-arg required for entity pool */ }
+    @Override public void setSbbContext(SbbContext context) { this.context = context; }
     @Override public void sbbRemove() { }
 
     @Override
@@ -48,21 +49,9 @@ public class RegistrationSbb implements Sbb, SleeEventHandler {
         LOG.info("[RegistrationSbb] REGISTER aor={} contact={} expires={} callId={}",
                 aor, contact, expires, event.callId());
 
-        if (expires == 0) {
-            registrations.computeIfPresent(aor, (k, contacts) -> {
-                contacts.remove(contact);
-                return contacts.isEmpty() ? null : contacts;
-            });
-            LOG.info("[RegistrationSbb] Unregistered aor={} contact={}", aor, contact);
-        } else {
-            registrations.merge(aor,
-                    new ArrayList<>(List.of(contact)),
-                    (old, nu) -> {
-                        if (!old.contains(contact)) old.add(contact);
-                        return old;
-                    });
-            LOG.info("[RegistrationSbb] Registered aor={} contact={} expires={}s", aor, contact, expires);
-        }
+        RegistrationProfile.register(context.getProfileFacility(), aor, contact, expires);
+        LOG.info("[RegistrationSbb] {} aor={} contact={} expires={}s",
+                expires == 0 ? "Unregistered" : "Registered", aor, contact, expires);
 
         // Fires custom event to downstream SBBs (e.g., presence, push notifications)
         LOG.debug("[RegistrationSbb] RegistrationUpdated: aor={} contact={} expires={}s", aor, contact, expires);
@@ -76,10 +65,6 @@ public class RegistrationSbb implements Sbb, SleeEventHandler {
     }
 
     public List<String> lookup(String aor) {
-        return registrations.getOrDefault(aor, List.of());
-    }
-
-    public ConcurrentMap<String, List<String>> getRegistrations() {
-        return registrations;
+        return RegistrationProfile.lookup(context.getProfileFacility(), aor);
     }
 }

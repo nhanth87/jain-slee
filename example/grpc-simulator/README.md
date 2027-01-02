@@ -7,7 +7,7 @@ No micro-jainslee dependency — runs independently on port **9090**.
 
 ## English — Run
 
-**Prerequisites:** JDK 21+, Maven 3.9+.
+**Prerequisites:** JDK 25, Maven 3.9+.
 
 ```bash
 cd example/grpc-simulator
@@ -53,7 +53,7 @@ Expected: **4 tests, 0 failures**.
 
 ## Tiếng Việt — Chạy thử
 
-**Yêu cầu:** JDK 21+, Maven 3.9+.
+**Yêu cầu:** JDK 25, Maven 3.9+.
 
 ```bash
 cd example/grpc-simulator

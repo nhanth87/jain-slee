@@ -262,35 +262,20 @@ void onInvite(SipInviteEvent e, ActivityContextInterface aci) {
 
 > 📄 File: example/example-quarkus-sip/src/main/java/com/example/sipgateway/sbbs/RegistrationSbb.java
 
-**Mục đích**: SIP Registrar — RFC 3261 REGISTER handler. Lưu AoR → Contact bindings trong `ConcurrentHashMap`.
+**Mục đích**: SIP Registrar — RFC 3261 REGISTER handler. SBB chỉ giữ logic; AoR → Contact là dữ liệu user nên nằm trong Profile.
 
-**State**: `ConcurrentHashMap<String, List<String>> registrations` — ánh xạ AoR → danh sách contact URIs.
+**State**: bảng Profile `SipRegistration` (`RegistrationProfile`), mỗi AoR một dòng, trường `contacts` = contact URI → thời điểm hết hạn. Dữ liệu còn nguyên khi SBB entity bị thu hồi, và khi bật `shared-profiles` thì node khác cũng tra được.
 
 **REGISTER handling**:
 
 ```java
 public void onSipRegisterEvent(SipRegisterEvent event, ActivityContextInterface aci) {
-    String aor = event.toUri();
-    String contact = event.contactUri();
-    int expires = event.expires();
+    // Nguyên tử: hai thiết bị của một user có thể đăng ký cùng lúc, ở hai node.
+    // expires == 0 xóa contact; contact hết hạn được dọn luôn.
+    RegistrationProfile.register(context.getProfileFacility(),
+            event.toUri(), event.contactUri(), event.expires());
 
-    if (expires == 0) {
-        // Unregister: xóa contact khỏi danh sách
-        registrations.computeIfPresent(aor, (k, contacts) -> {
-            contacts.remove(contact);
-            return contacts.isEmpty() ? null : contacts;
-        });
-    } else {
-        // Register: thêm contact vào danh sách (không trùng lặp)
-        registrations.merge(aor,
-                new ArrayList<>(List.of(contact)),
-                (old, nu) -> {
-                    if (!old.contains(contact)) old.add(contact);
-                    return old;
-                });
-    }
-    // Gửi 200 OK qua @InjectRa
-    RaCommandPort port = this.sipRa;
+    RaCommandPort port = this.sipRa;          // mạng đi qua RA
     if (port != null) {
         port.sendCommand(new SendResponse(event.callId(), 200, "OK"));
     }

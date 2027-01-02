@@ -195,7 +195,6 @@ class SpringUssdSmokeTest {
         UssdSubscriberProfile sub = (UssdSubscriberProfile) plo.getProfile();
         sub.setMsisdn(msisdn);
         sub.setTier(tier);
-        demoContext.seedTier(msisdn, tier);
     }
 
     private void bindEventMappings() {

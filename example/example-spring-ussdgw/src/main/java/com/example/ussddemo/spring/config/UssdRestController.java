@@ -58,11 +58,11 @@ public final class UssdRestController {
         String sessionId = UUID.randomUUID().toString();
         LOG.info("[USSD-REST] begin session={} msisdn={} ussd={}", sessionId, msisdn, ussdString);
 
-        // Prepare the HTTP SBB entity and session state
-        demoBootstrap.prepareHttpSession(sessionId, callbackUrl, null);
+        // Session state
+        demoBootstrap.storeCallbackUrl(sessionId, callbackUrl);
 
-        // Create activity context and fire the USSD begin event
-        ActivityContextInterface aci = container.createActivityContext(sessionId);
+        // Create the activity of this dialogue and fire the USSD begin event
+        ActivityContextInterface aci = container.createNullActivity(sessionId);
         HttpUssdBeginEvent event = new HttpUssdBeginEvent(sessionId, msisdn, ussdString, callbackUrl);
         container.routeEvent(event, aci);
 

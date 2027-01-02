@@ -10,56 +10,50 @@
 
 package com.example.ussddemo.spring;
 
-import com.microjainslee.api.Profile;
-import com.microjainslee.api.ProfileID;
+import com.microjainslee.api.ProfileAbstractCmp;
+import com.microjainslee.api.ProfileAccessorInvoker;
+
+import java.lang.reflect.Method;
 
 /**
- * Subscriber profile with msisdn and tier for USSD menu routing.
+ * Subscriber profile seeded at bootstrap. Tier stored as String (GOLD/SILVER/STANDARD).
  */
-public final class UssdSubscriberProfile implements Profile {
+public final class UssdSubscriberProfile extends ProfileAbstractCmp {
 
-    private String msisdn;
-    private String tier;
-    private ProfileID profileId;
+    public static final String TABLE_NAME = "ussdSubscribers";
 
-    public String getMsisdn() { return msisdn; }
-    public void setMsisdn(String msisdn) { this.msisdn = msisdn; }
-    public String getTier() { return tier; }
-    public void setTier(String tier) { this.tier = tier; }
-
-    @Override
-    public ProfileID getProfileID() {
-        return profileId;
+    public String getMsisdn() {
+        return (String) ProfileAccessorInvoker.getValue(this, findGetter("msisdn"));
     }
 
-    void setProfileId(ProfileID profileId) {
-        this.profileId = profileId;
+    public void setMsisdn(String msisdn) {
+        ProfileAccessorInvoker.setValue(this, findSetter("msisdn", String.class), msisdn);
     }
 
-    @Override
-    public Object getCmpField(String fieldName) {
-        return switch (fieldName) {
-            case "msisdn" -> msisdn;
-            case "tier" -> tier;
-            default -> null;
-        };
+    public String getTier() {
+        String v = (String) ProfileAccessorInvoker.getValue(this, findGetter("tier"));
+        return v == null ? "STANDARD" : v;
     }
 
-    @Override
-    public void setCmpField(String fieldName, Object value) {
-        switch (fieldName) {
-            case "msisdn" -> {
-                if (value instanceof String s) msisdn = s;
-            }
-            case "tier" -> {
-                if (value instanceof String s) tier = s;
-            }
-            default -> { /* ignore unknown */ }
+    public void setTier(String tier) {
+        ProfileAccessorInvoker.setValue(this, findSetter("tier", String.class), tier);
+    }
+
+    private static Method findGetter(String field) {
+        String name = "get" + Character.toUpperCase(field.charAt(0)) + field.substring(1);
+        try {
+            return UssdSubscriberProfile.class.getDeclaredMethod(name);
+        } catch (NoSuchMethodException e) {
+            throw new IllegalArgumentException("no getter for " + field, e);
         }
     }
 
-    @Override
-    public String[] getCmpFieldNames() {
-        return new String[]{"msisdn", "tier"};
+    private static Method findSetter(String field, Class<?> type) {
+        String name = "set" + Character.toUpperCase(field.charAt(0)) + field.substring(1);
+        try {
+            return UssdSubscriberProfile.class.getDeclaredMethod(name, type);
+        } catch (NoSuchMethodException e) {
+            throw new IllegalArgumentException("no setter for " + field, e);
+        }
     }
 }

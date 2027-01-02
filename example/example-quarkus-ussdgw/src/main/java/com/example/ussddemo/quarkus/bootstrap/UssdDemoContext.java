@@ -4,8 +4,8 @@
 
 package com.example.ussddemo.quarkus.bootstrap;
 
-import com.microjainslee.api.ActivityContextInterface;
 import com.microjainslee.core.MicroSleeContainer;
+import com.microjainslee.ra.httpserver.collab.HttpServerSessionStore;
 
 /**
  * Bridge between the CDI bootstrap and pooled SBBs.
@@ -24,10 +24,10 @@ public interface UssdDemoContext {
 
     String ss7EntityId(String sessionId);
 
-    String httpEntityId(String sessionId);
-
     void releaseSession(String sessionId);
 
-    void prepareHttpSession(String sessionId, String callbackUrl,
-                            ActivityContextInterface aci);
+    void openSession(String sessionId, String callbackUrl);
+
+    /** {@code null} when the session is unknown. */
+    HttpServerSessionStore.SessionSnapshot session(String sessionId);
 }

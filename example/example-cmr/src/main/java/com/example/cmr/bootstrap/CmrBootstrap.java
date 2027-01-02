@@ -29,6 +29,7 @@ import com.example.cmr.repo.InMemoryMediaRepository;
 import com.example.cmr.sbbs.ArticleSbb;
 import com.example.cmr.sbbs.HttpGatewaySbb;
 import com.example.cmr.sbbs.MediaSbb;
+import com.example.cmr.profile.CmrProfiles;
 import com.example.cmr.sbbs.NotificationSbb;
 import com.example.cmr.sbbs.UserSessionSbb;
 import com.example.cmr.storage.LocalStorageRa;
@@ -203,6 +204,8 @@ public final class CmrBootstrap {
     private void wireCmr(MicroSleeContainer container, MonitorHandler monitor) {
         List<Category> categories = parseCategories(categoriesSpec);
 
+        CmrProfiles.createTables(container.getProfileFacility());
+
         // storage + auth resource adaptors (3-port).
         storage = new LocalStorageRa(Path.of(uploadDir), "/media");
         container.registerRa(storage, storage);
@@ -217,7 +220,7 @@ public final class CmrBootstrap {
                 container.routeEvent(ev, container.createActivityContext("cmr-http-" + UUID.randomUUID()));
 
         SiteHandler site = new SiteHandler(siteName, sessionCookie, sessionTtl, categories,
-                articles, media, storage, auth, sink);
+                articles, media, storage, auth, container.getProfileFacility(), sink);
 
         // content SBBs + the single HTTP gateway SBB.
         container.registerSbbType(ArticleSbb.class,

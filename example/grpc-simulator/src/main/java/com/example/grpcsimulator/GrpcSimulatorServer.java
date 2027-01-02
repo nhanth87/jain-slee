@@ -39,6 +39,11 @@ public final class GrpcSimulatorServer {
         server.start();
     }
 
+    /** Returns when the server has stopped. Its threads are daemons: they keep no JVM alive. */
+    public void awaitTermination() throws InterruptedException {
+        server.awaitTermination();
+    }
+
     public synchronized boolean isShutdown() {
         return server.isShutdown();
     }

@@ -12,14 +12,11 @@ import com.example.ussddemo.events.UssdResponseEvent;
 import com.example.ussddemo.sbbs.GrpcClientSbb;
 import com.example.ussddemo.sbbs.HttpServerSbb;
 import com.example.ussddemo.sbbs.Ss7UssdIngressSbb;
-import com.microjainslee.api.ActivityContextInterface;
-import com.microjainslee.api.Profile;
+import com.microjainslee.api.ProfileAlreadyExistsException;
 import com.microjainslee.api.ProfileFacility;
 import com.microjainslee.api.ProfileLocalObject;
 import com.microjainslee.api.SleeEvent;
 import com.microjainslee.core.MicroSleeContainer;
-import com.microjainslee.core.SbbLifecycleManager;
-import com.microjainslee.core.SimpleSbbLocalObject;
 import com.microjainslee.ra.grpc.GrpcActivityContextLookup;
 import com.microjainslee.ra.grpc.GrpcMenuCommand;
 import com.microjainslee.ra.grpc.GrpcMenuEventFactory;
@@ -54,11 +51,9 @@ public final class EmbeddedUssdBootstrap {
     public static final String HTTP_SERVER_RA = "http-server-ra";
     public static final String HTTP_CALLBACK_RA = "httpCallbackRa";
     public static final String GRPC_MENU_RA = "grpc-menu-ra";
-    public static final String PROFILE_TABLE = "ussdSubscribers";
 
     private final MicroSleeContainer container;
     private final UssdDemoRuntime runtime;
-    private final ConcurrentHashMap<String, String> tiersByMsisdn = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> callbackUrls = new ConcurrentHashMap<>();
 
     private HttpServerRaEndpoint httpServerEndpoint;
@@ -88,11 +83,6 @@ public final class EmbeddedUssdBootstrap {
         // the gRPC channel is owned + shut down by the RA (deactivate above).
     }
 
-    public String tierFor(String msisdn) {
-        return tiersByMsisdn.getOrDefault(msisdn, "STANDARD");
-    }
-
-    public String httpEntityId(String sessionId) { return "HttpServer/" + sessionId; }
     public String ss7EntityId(String sessionId) { return "Ss7UssdIngress/" + sessionId; }
 
     public void storeCallbackUrl(String sessionId, String callbackUrl) {
@@ -100,20 +90,8 @@ public final class EmbeddedUssdBootstrap {
     }
     public String callbackUrlFor(String sessionId) { return callbackUrls.get(sessionId); }
 
-    public void prepareHttpSession(String sessionId, String callbackUrl, ActivityContextInterface aci) {
-        storeCallbackUrl(sessionId, callbackUrl);
-        SimpleSbbLocalObject httpLo = container.acquireEntity(httpEntityId(sessionId), HttpServerSbb.class);
-        httpLo.setPriority(15);
-        HttpServerSbb httpSbb = (HttpServerSbb) httpLo.getSbb();
-        httpSbb.bindSelf(httpLo);
-        container.attach(sessionId, httpLo);
-        try { waitForActivation(httpLo); }
-        catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException("HTTP SBB activation interrupted", e); }
-    }
-
     public void releaseSession(String sessionId) {
         container.releaseEntity(ss7EntityId(sessionId));
-        container.releaseEntity(httpEntityId(sessionId));
         callbackUrls.remove(sessionId);
     }
 
@@ -126,19 +104,22 @@ public final class EmbeddedUssdBootstrap {
 
     private void seedProfiles() {
         ProfileFacility facility = container.getProfileFacility();
-        facility.createProfileTable(PROFILE_TABLE);
+        facility.createProfileTable(UssdSubscriberProfile.TABLE_NAME, UssdSubscriberProfile.class);
         seedSubscriber(facility, "251911000001", "GOLD");
         seedSubscriber(facility, "251911000002", "SILVER");
         LOG.info("Seeded {} subscriber profiles", 2);
     }
 
     private void seedSubscriber(ProfileFacility facility, String msisdn, String tier) {
-        ProfileLocalObject plo = facility.createProfile(PROFILE_TABLE, msisdn, UssdSubscriberProfile.class);
-        Profile profile = plo.getProfile();
-        UssdSubscriberProfile sub = (UssdSubscriberProfile) profile;
-        sub.setMsisdn(msisdn);
-        sub.setTier(tier);
-        tiersByMsisdn.put(msisdn, tier);
+        try {
+            ProfileLocalObject plo = facility.createProfile(
+                    UssdSubscriberProfile.TABLE_NAME, msisdn, UssdSubscriberProfile.class);
+            UssdSubscriberProfile sub = (UssdSubscriberProfile) plo.getProfile();
+            sub.setMsisdn(msisdn);
+            sub.setTier(tier);
+        } catch (ProfileAlreadyExistsException e) {
+            LOG.info("Subscriber {} exists already, e.g. seeded by another node", msisdn);
+        }
     }
 
     private void wireHttpServerRa(int port) {
@@ -224,10 +205,4 @@ public final class EmbeddedUssdBootstrap {
         LOG.info("Event-to-SBB mappings bound");
     }
 
-    private static void waitForActivation(SimpleSbbLocalObject lo) throws InterruptedException {
-        for (int i = 0; i < 50; i++) {
-            if (lo.getEntityState().getLifecycleState() == SbbLifecycleManager.State.READY) return;
-            Thread.sleep(10L);
-        }
-    }
 }

@@ -29,7 +29,6 @@ public final class UssdDemoContext {
     private static volatile UssdDemoRuntime runtime;
     private static volatile UssdDemoContext instance;
 
-    private final ConcurrentHashMap<String, String> tiersByMsisdn = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> callbackUrls = new ConcurrentHashMap<>();
 
     public UssdDemoContext() {
@@ -62,15 +61,6 @@ public final class UssdDemoContext {
 
     // ---- session tracking (mirrors EmbeddedUssdBootstrap) ----
 
-    public String tierFor(String msisdn) {
-        return tiersByMsisdn.getOrDefault(msisdn, "STANDARD");
-    }
-
-    public void seedTier(String msisdn, String tier) {
-        tiersByMsisdn.put(msisdn, tier);
-    }
-
-    public String httpEntityId(String sessionId) { return "HttpServer/" + sessionId; }
     public String ss7EntityId(String sessionId) { return "Ss7UssdIngress/" + sessionId; }
 
     public void storeCallbackUrl(String sessionId, String callbackUrl) {
@@ -81,7 +71,6 @@ public final class UssdDemoContext {
 
     public void releaseSession(String sessionId) {
         container.releaseEntity(ss7EntityId(sessionId));
-        container.releaseEntity(httpEntityId(sessionId));
         callbackUrls.remove(sessionId);
     }
 

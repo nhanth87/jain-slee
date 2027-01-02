@@ -10,15 +10,13 @@ import com.example.ussddemo.quarkus.events.HttpUssdBeginEvent;
 import com.example.ussddemo.quarkus.sbbs.GrpcClientSbb;
 import com.example.ussddemo.quarkus.sbbs.HttpServerSbb;
 import com.example.ussddemo.quarkus.sbbs.Ss7UssdIngressSbb;
-import com.microjainslee.api.ActivityContextInterface;
-import com.microjainslee.api.Profile;
+import com.microjainslee.api.ProfileAlreadyExistsException;
 import com.microjainslee.api.ProfileFacility;
+import com.microjainslee.api.ProfileID;
 import com.microjainslee.api.ProfileLocalObject;
 import com.microjainslee.api.SleeEvent;
 import com.microjainslee.autonomous.AutonomousGuardian;
 import com.microjainslee.core.MicroSleeContainer;
-import com.microjainslee.core.SbbLifecycleManager;
-import com.microjainslee.core.SimpleSbbLocalObject;
 import com.microjainslee.core.ies.InitialEventSelectorDispatcher;
 import com.microjainslee.ra.grpc.GrpcActivityContextLookup;
 import com.microjainslee.ra.grpc.GrpcMenuEventFactory;
@@ -28,6 +26,8 @@ import com.microjainslee.ra.grpc.GrpcMenuResult;
 import com.microjainslee.ra.grpc.GrpcMenuUpstream;
 import com.microjainslee.ra.httpserver.HttpServerRaEndpoint;
 import com.microjainslee.ra.httpserver.HttpServerResourceAdaptor;
+import com.microjainslee.ra.httpserver.collab.HttpServerSessionStore;
+import com.microjainslee.ra.httpserver.events.HttpWebRequestEvent;
 import com.microjainslee.ra.prometheus.PrometheusResourceAdaptor;
 import com.microjainslee.ra.prometheus.PrometheusRaEndpoint;
 import com.microjainslee.telemetry.MicrometerTelemetryPort;
@@ -48,8 +48,6 @@ import jakarta.inject.Inject;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Quarkus CDI bootstrap — wires vendor-ras Resource Adaptors into the
@@ -81,7 +79,6 @@ public final class UssdDemoBootstrap implements UssdDemoContext {
             name = "ussd.http.port", defaultValue = "8080")
     int httpPort;
 
-    private final ConcurrentHashMap<String, String> tiersByMsisdn = new ConcurrentHashMap<>();
     /** Run-forever self-protection: trims caches / compacts off-heap arenas
      *  / guarded GC on JVM memory-threshold notifications. Zero threads. */
     private volatile AutonomousGuardian guardian;
@@ -144,7 +141,9 @@ public final class UssdDemoBootstrap implements UssdDemoContext {
 
     @Override
     public String tierFor(String msisdn) {
-        return tiersByMsisdn.getOrDefault(msisdn, "STANDARD");
+        ProfileLocalObject row = container.getProfileFacility()
+                .getProfile(new ProfileID(UssdSubscriberProfile.TABLE_NAME, msisdn));
+        return row != null && row.getProfile() instanceof UssdSubscriberProfile sub ? sub.getTier() : "STANDARD";
     }
 
     @Override
@@ -159,29 +158,20 @@ public final class UssdDemoBootstrap implements UssdDemoContext {
 
     @Override public String ss7EntityId(String sessionId) { return "Ss7UssdIngress/" + sessionId; }
 
-    @Override public String httpEntityId(String sessionId) { return "HttpServer/" + sessionId; }
-
     @Override
     public void releaseSession(String sessionId) {
         container.releaseEntity(ss7EntityId(sessionId));
-        container.releaseEntity(httpEntityId(sessionId));
     }
 
     @Override
-    public void prepareHttpSession(String sessionId, String callbackUrl, ActivityContextInterface aci) {
+    public void openSession(String sessionId, String callbackUrl) {
         sessionStore.open(sessionId);
         sessionStore.attachCallback(sessionId, callbackUrl);
-        SimpleSbbLocalObject httpLo = container.acquireEntity(httpEntityId(sessionId), HttpServerSbb.class);
-        httpLo.setPriority(15);
-        HttpServerSbb httpSbb = (HttpServerSbb) httpLo.getSbb();
-        httpSbb.bindSelf(httpLo);
-        container.attach(sessionId, httpLo);
-        try {
-            waitForActivation(httpLo);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("HTTP SBB activation interrupted", e);
-        }
+    }
+
+    @Override
+    public HttpServerSessionStore.SessionSnapshot session(String sessionId) {
+        return sessionStore.get(sessionId);
     }
 
     // ── wiring ──
@@ -272,7 +262,7 @@ public final class UssdDemoBootstrap implements UssdDemoContext {
 
     private void seedProfiles() {
         ProfileFacility facility = container.getProfileFacility();
-        facility.createProfileTable(UssdSubscriberProfile.TABLE_NAME);
+        facility.createProfileTable(UssdSubscriberProfile.TABLE_NAME, UssdSubscriberProfile.class);
         seedSubscriber(facility, "251911000001", "GOLD");
         seedSubscriber(facility, "251911000002", "SILVER");
         LOG.info("Seeded {} subscriber profiles", 2);
@@ -282,11 +272,11 @@ public final class UssdDemoBootstrap implements UssdDemoContext {
         try {
             ProfileLocalObject plo = facility.createProfile(UssdSubscriberProfile.TABLE_NAME, msisdn,
                     UssdSubscriberProfile.class);
-            Profile profile = plo.getProfile();
-            UssdSubscriberProfile sub = (UssdSubscriberProfile) profile;
+            UssdSubscriberProfile sub = (UssdSubscriberProfile) plo.getProfile();
             sub.setMsisdn(msisdn);
             sub.setTier(tier);
-            tiersByMsisdn.put(msisdn, tier);
+        } catch (ProfileAlreadyExistsException e) {
+            LOG.info("Subscriber {} exists already, e.g. seeded by another node", msisdn);
         } catch (Exception e) {
             throw new IllegalStateException("Failed to seed profile for " + msisdn, e);
         }
@@ -301,6 +291,8 @@ public final class UssdDemoBootstrap implements UssdDemoContext {
                 () -> new GrpcClientSbb(container));
         container.registerSbbType(HttpServerSbb.class,
                 () -> new HttpServerSbb(container, this));
+        container.mapEventToSbb(HttpWebRequestEvent.class, "HttpServerSbb");
+        container.mapEventToSbb(HttpUssdBeginEvent.class, "HttpServerSbb");
         LOG.info("Registered pooled SBB types: Ss7UssdIngress, GrpcClient, HttpServer");
     }
 
@@ -315,10 +307,4 @@ public final class UssdDemoBootstrap implements UssdDemoContext {
         LOG.info("Initial Event Selector dispatcher bound (container-backed)");
     }
 
-    private static void waitForActivation(SimpleSbbLocalObject lo) throws InterruptedException {
-        for (int i = 0; i < 50; i++) {
-            if (lo.getEntityState().getLifecycleState() == SbbLifecycleManager.State.READY) return;
-            Thread.sleep(10L);
-        }
-    }
 }

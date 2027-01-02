@@ -56,6 +56,7 @@ public final class MicroSleeConfiguration {
     private final boolean clusterEnabled;
     private final String clusterStack;
     private final String clusterInitialHosts;
+    private final boolean sharedProfiles;
     private final String nodeId;
     // Production P1.4 — Javassist CMP codegen (S2). When the optional
     // jainslee-codegen module is on the runtime classpath the pool uses it
@@ -100,6 +101,7 @@ public final class MicroSleeConfiguration {
         this.clusterEnabled = builder.clusterEnabled;
         this.clusterStack = builder.clusterStack;
         this.clusterInitialHosts = builder.clusterInitialHosts;
+        this.sharedProfiles = builder.sharedProfiles;
         this.nodeId = builder.nodeId;
         this.codegenEnabled = builder.codegenEnabled;
         this.deployDir = builder.deployDir;
@@ -213,6 +215,11 @@ public final class MicroSleeConfiguration {
         return clusterInitialHosts;
     }
 
+    /** Whether the Profile tables are shared by the nodes of the cluster. Default {@code false}. */
+    public boolean isSharedProfiles() {
+        return sharedProfiles;
+    }
+
     /**
      * Production P2.1 — stable node id for this JVM. When {@code null}
      * (the default) the {@code ClusterManager} generates a short
@@ -321,6 +328,7 @@ public final class MicroSleeConfiguration {
         private boolean clusterEnabled = DEFAULT_CLUSTER_ENABLED;
         private String clusterStack = DEFAULT_CLUSTER_STACK;
         private String clusterInitialHosts = DEFAULT_CLUSTER_INITIAL_HOSTS;
+        private boolean sharedProfiles;
         private String nodeId = null;
         // Production P1.4 — Javassist codegen fields. Default behaviour
         // keeps the reflective CmpAccessorInvoker path; the codegen is
@@ -450,6 +458,17 @@ public final class MicroSleeConfiguration {
             if (clusterInitialHosts != null && !clusterInitialHosts.isBlank()) {
                 this.clusterInitialHosts = clusterInitialHosts;
             }
+            return this;
+        }
+
+        /**
+         * Share the Profile tables between the nodes: a change made on one node is seen by the
+         * others, and {@code addToLong} / {@code compareAndSetField} are atomic across the
+         * cluster. Needs {@link #clusterEnabled(boolean)} or a bound cluster manager; without
+         * one {@code start()} fails. Default {@code false}: each node has its own Profiles.
+         */
+        public Builder sharedProfiles(boolean sharedProfiles) {
+            this.sharedProfiles = sharedProfiles;
             return this;
         }
 

@@ -15,6 +15,44 @@ SBB = một class Java chứa **logic nghiệp vụ**, được runtime gọi kh
 - Gửi dữ liệu ra ngoài **duy nhất** qua `RaCommandPort.sendCommand(command)`.
 - Mỗi **entity** (một instance phục vụ một session) chạy tuần tự trên virtual thread riêng → code trong SBB **không cần lock**.
 
+### Ai giữ việc gì (vai trò theo JSR-240)
+
+| | Giữ | Không làm |
+|---|---|---|
+| **SBB** | Logic dịch vụ; state của *chính phiên này* (field / CMP) | Mạng, database, file, tạo thread, chờ, biến static thay đổi được |
+| **RA** | I/O mạng **và database**; kết nối, retry | Logic dịch vụ, Profile, gọi ngược SBB |
+| **Profile** | Dữ liệu user / thuê bao: gói cước, số dư, đăng ký, checkpoint phiên | Truy cập DB đồng bộ trên đường xử lý event |
+
+Database cũng là hệ thống bên ngoài: gọi qua command của RA và nhận kết quả bằng event, hoặc
+nạp sẵn vào Profile. Lấy dữ liệu user từ SBB:
+
+```java
+private SbbContext ctx;
+
+@Override public void setSbbContext(SbbContext ctx) { this.ctx = ctx; }
+
+private void charge(String msisdn, long cents) {
+    ProfileFacility profiles = ctx.getProfileFacility();   // no MicroSleeContainer needed
+    ProfileLocalObject user = profiles.getProfile(new ProfileID("Subscriber", msisdn));
+    if (user == null) { /* unknown subscriber */ return; }
+    profiles.addToLong(new ProfileID("Billing", msisdn), "balanceCents", -cents);  // never get + set
+}
+```
+
+Container kiểm tra khi đăng ký type (`SleeRoleCheck`, đọc class file):
+`-Djainslee.role-check=warn` (mặc định) ghi log mỗi class một lần, `strict` từ chối đăng ký,
+`off` bỏ qua; `-Djainslee.role-check.allow=com.example.A,com.example.B` miễn cho từng class.
+Quarkus kiểm tra thêm lúc build, vì native image không còn class file để đọc. Bộ kiểm tra đọc
+SBB, class lồng bên trong và lớp cha, **không** đi vào các helper mà SBB gọi.
+Trong repo này `RoleArchitectureTest` báo lỗi khi có vi phạm mới.
+
+**Khi chạy cluster**, bật `sharedProfiles(true)` (Quarkus: `shared-profiles=true` cùng với
+`cluster-enabled=true`) để mọi node dùng chung dữ liệu user; code SBB không đổi
+([ADR 0008](../adr/0008-shared-profiles.md)). Không bật thì Profile nằm riêng trên từng node.
+Khai báo class của dòng trên mọi node, `createProfileTable(name, UserProfile.class)`, và khi
+tạo dữ liệu mẫu phải chấp nhận `ProfileAlreadyExistsException`: node khác có thể đã tạo rồi.
+Với số dư, hãy chạy witness và đặt `-Dmicrojainslee.profile.split=fenced` trên mọi member.
+
 ---
 
 ## 2. Template chuẩn — SBB stateless
@@ -190,6 +228,7 @@ Child bị cascade-remove khi parent remove.
 
 ## 8. Checklist trước khi mở PR
 
+- [ ] Chạy được với `-Djainslee.role-check=strict`; dữ liệu user nằm trong Profile, không nằm trong field hay static map.
 - [ ] SBB không import Netty/Quarkus/Spring/RA-internal class nào — chỉ `com.microjainslee.api.*` + event/command của RA.
 - [ ] Không `routeEvent` lại event vừa nhận (anti-pattern #1).
 - [ ] `@InjectRa` name khớp `getRaName()` — grep để chắc chắn.

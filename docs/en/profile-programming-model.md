@@ -164,6 +164,13 @@ Per-delivery **full undo-log** (C3): if the event handler throws after profile w
 
 See [PROFILE-IMPLEMENTATION-PLAN.md](../../design-ideas/PROFILE-IMPLEMENTATION-PLAN.md) for contracts, invariants I1–I6, and test gates.
 
+## 10a. Shared by the cluster (ADR 0008)
+
+`sharedProfiles(true)` makes all nodes work on the same rows. Reads and field writes stay in
+memory, field writes follow to the other nodes after the commit, and the operations of section 5
+are atomic across the cluster. See [ADR 0008](../adr/0008-shared-profiles.md) for split
+networks, limits and measurements.
+
 ## 11. Runtime binding — ProfileAccessorBridge (ADR 0004)
 
 **Changed 2026-08-24.** The old split-package shadow is gone: there are no

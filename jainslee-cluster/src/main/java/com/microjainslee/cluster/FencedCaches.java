@@ -25,11 +25,12 @@ import org.infinispan.manager.EmbeddedCacheManager;
 import org.infinispan.notifications.Listener;
 import org.infinispan.notifications.cachelistener.annotation.TopologyChanged;
 import org.infinispan.notifications.cachelistener.event.TopologyChangedEvent;
+import org.infinispan.partitionhandling.PartitionHandling;
 import org.infinispan.statetransfer.CommitManager;
 import org.infinispan.topology.CacheTopology;
 
 /**
- * The caches that decide ownership, defined on every member before it joins a view.
+ * The caches that decide ownership, and the shared Profiles, defined on every member before it joins a view.
  *
  * <p>The coordinator picks a cache's partition handling when the first member opens it,
  * from the <em>coordinator's own</em> configuration of that cache. A coordinator without
@@ -76,6 +77,7 @@ final class FencedCaches {
         Map<String, EntryMergePolicy<?, ?>> all = new LinkedHashMap<>();
         all.put(DIALOG_LEASES, new RaDialogLeaseMergePolicy());
         all.put(Ss7DialogCacheNames.SCTP_ENDPOINT_LEASE, new SctpEndpointLeaseMergePolicy());
+        all.put(ClusteredProfileStore.CACHE_NAME, new ProfileRowMergePolicy());
         return all;
     }
 
@@ -86,6 +88,12 @@ final class FencedCaches {
             // per round trip, and a takeover waits for it: 2-3 s with the default 256. One
             // entry per SS7 link needs one segment.
             builder.clustering().hash().numSegments(1);
+        }
+        if (name.equals(ClusteredProfileStore.CACHE_NAME)) {
+            builder.clustering().hash().numSegments(32);
+            if (!ClusteredProfileStore.fenced()) {
+                builder.clustering().partitionHandling().whenSplit(PartitionHandling.ALLOW_READ_WRITES);
+            }
         }
         return builder;
     }

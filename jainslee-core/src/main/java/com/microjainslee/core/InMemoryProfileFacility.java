@@ -27,6 +27,7 @@ import com.microjainslee.api.ProfileTable;
 import com.microjainslee.api.ProfileTablePort;
 import com.microjainslee.api.ProfileUpdatedEvent;
 import com.microjainslee.api.SLEEException;
+import com.microjainslee.api.SharedProfileStore;
 import com.microjainslee.api.SleeEvent;
 import com.microjainslee.api.UnrecognizedProfileTableNameException;
 
@@ -38,8 +39,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
@@ -149,6 +152,17 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
      */
     private final Set<ProfileID> dirtySet = ConcurrentHashMap.newKeySet();
 
+    /** Rows shared with the other nodes of the cluster; null = the profiles of this node only. */
+    private volatile SharedProfiles shared;
+
+    /**
+     * Fields added to a durable row of a shared table: the version of the row and the run of
+     * the cluster it belongs to. {@link #rehydrateFromDurableStore()} needs both to tell a row
+     * the cluster changed while this node was down from one only this node still has.
+     */
+    private static final String DURABLE_STAMP = "_stamp";
+    private static final String DURABLE_EPOCH = "_epoch";
+
     /** Background flusher virtual thread (null when no durable store). */
     private volatile Thread flusherThread;
     private final AtomicBoolean flusherRunning = new AtomicBoolean(false);
@@ -203,27 +217,57 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
         if (profileClass == null) {
             throw new IllegalArgumentException("profileClass is required");
         }
+        return createRow(tableName, profileName, profileClass, Map.of());
+    }
+
+    private ProfileLocalObject createRow(String tableName, String profileName,
+            Class<? extends Profile> profileClass, Map<String, Object> fields) {
         InMemoryProfileTable table = tables.get(tableName);
         if (table == null) {
             throw new UnrecognizedProfileTableNameException(
                     "No profile table named '" + tableName + "'");
         }
-        if (table.containsProfile(profileName)) {
+        ProfileID id = new ProfileID(tableName, profileName);
+        Profile profile = newProfile(profileClass, id);
+        table.rowFactory(name -> newProfile(profileClass, new ProfileID(tableName, name)));
+        SharedProfiles cluster = sharing(tableName);
+        if (cluster != null && !(profile instanceof ProfileAbstractCmp)) {
+            throw new IllegalArgumentException(profileClass.getName() + " keeps its fields in the object: "
+                    + "the rows of the shared table '" + tableName + "' must extend ProfileAbstractCmp");
+        }
+        // Shared: the cluster decides who creates the row, and the table follows.
+        boolean created = !table.containsProfile(profileName)
+                && (cluster != null ? cluster.create(id, fields) : table.put(profileName, profile));
+        if (!created) {
             throw new ProfileAlreadyExistsException(
                     "Profile '" + profileName + "' already exists in table '" + tableName + "'");
         }
-        Profile profile = instantiateProfile(profileClass);
-        if (profile instanceof ProfileAbstractCmp) {
-            ((ProfileAbstractCmp) profile).bindProfile(tableName, profileName);
-        }
-        if (!table.put(profileName, profile)) {
-            throw new ProfileAlreadyExistsException(
-                    "Profile '" + profileName + "' already exists in table '" + tableName + "'");
+        if (cluster == null) {
+            fields.forEach((field, value) -> table.writeField(profileName, field, value));
+            markDirty(id);
         }
         // C5: queue added event (non-blocking)
-        queueEvent(tableName, profileName,
-                new ProfileAddedEvent(new ProfileID(tableName, profileName), System.currentTimeMillis()));
+        queueEvent(tableName, profileName, new ProfileAddedEvent(id, System.currentTimeMillis()));
         return table.getProfile(profileName);
+    }
+
+    private Profile newProfile(Class<? extends Profile> profileClass, ProfileID id) {
+        Profile profile = instantiateProfile(profileClass);
+        if (profile instanceof ProfileAbstractCmp cmp) {
+            cmp.bindProfile(id.getProfileTableName(), id.getProfileName());
+        }
+        return profile;
+    }
+
+    private SharedProfiles sharing(String tableName) {
+        SharedProfiles s = shared;
+        return s != null && s.covers(tableName) ? s : null;
+    }
+
+    private void markDirty(ProfileID id) {
+        if (durableStore != null) {
+            dirtySet.add(id);
+        }
     }
 
     /** {@inheritDoc} */
@@ -250,8 +294,16 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
             throw new UnrecognizedProfileTableNameException(
                     "No profile table named '" + id.getProfileTableName() + "'");
         }
-        Profile removed = table.remove(id.getProfileName());
-        if (removed != null) {
+        SharedProfiles cluster = sharing(id.getProfileTableName());
+        boolean removed;
+        if (cluster != null) {
+            removed = table.containsProfile(id.getProfileName());
+            cluster.remove(id);
+        } else {
+            removed = table.remove(id.getProfileName()) != null;
+        }
+        if (removed) {
+            markDirty(id);
             // C5: queue removed event
             queueEvent(id.getProfileTableName(), id.getProfileName(),
                     new ProfileRemovedEvent(id, System.currentTimeMillis()));
@@ -264,11 +316,29 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
         if (tableName == null) {
             throw new IllegalArgumentException("tableName is required");
         }
-        InMemoryProfileTable prior = tables.putIfAbsent(tableName, new InMemoryProfileTable(tableName));
+        InMemoryProfileTable table = new InMemoryProfileTable(tableName);
+        InMemoryProfileTable prior = tables.putIfAbsent(tableName, table);
         if (prior == null) {
             LOG.debug("Created profile table '{}'", tableName);
+            SharedProfiles cluster = sharing(tableName);
+            if (cluster != null) {
+                cluster.attach(table);
+            }
         } else {
             LOG.debug("Profile table '{}' already exists; createProfileTable is a no-op", tableName);
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public void createProfileTable(String tableName, Class<? extends Profile> profileClass) {
+        if (profileClass == null) {
+            throw new IllegalArgumentException("profileClass is required");
+        }
+        createProfileTable(tableName);
+        InMemoryProfileTable table = tables.get(tableName);
+        if (table != null) {
+            table.rowFactory(name -> newProfile(profileClass, new ProfileID(tableName, name)));
         }
     }
 
@@ -278,12 +348,17 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
         if (tableName == null) {
             return;
         }
+        SharedProfiles cluster = sharing(tableName);
+        if (cluster != null) {
+            cluster.removeAll(tableName);
+        }
         InMemoryProfileTable removed = tables.remove(tableName);
         defaultSpecs.remove(tableName);
         eventSinks.remove(tableName);
         coalescingBuffers.remove(tableName);
         lifecycleQueues.remove(tableName);
         if (removed != null) {
+            removed.snapshotProfiles().keySet().forEach(row -> markDirty(new ProfileID(tableName, row)));
             LOG.debug("Removed profile table '{}' ({} rows)", tableName, removed.getProfileCount());
         }
     }
@@ -350,17 +425,7 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
                     "No default profile registered for table '" + tableName
                     + "'. Call setDefaultProfile() before createFromDefault().");
         }
-        ProfileLocalObject plo = createProfile(tableName, profileName, spec.profileClass);
-        // Apply field snapshot from default.
-        if (!spec.fieldSnapshot.isEmpty()) {
-            for (Map.Entry<String, Object> entry : spec.fieldSnapshot.entrySet()) {
-                try {
-                    table.writeField(profileName, entry.getKey(), entry.getValue());
-                } catch (IllegalArgumentException ignored) {
-                    // Row gone by race (extremely unlikely) — skip field.
-                }
-            }
-        }
+        ProfileLocalObject plo = createRow(tableName, profileName, spec.profileClass, spec.fieldSnapshot);
         LOG.debug("Created profile '{}' in table '{}' from default ({} fields cloned)",
                 profileName, tableName, spec.fieldSnapshot.size());
         return plo;
@@ -444,7 +509,15 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
             throws ProfileNotFoundException, UnrecognizedProfileTableNameException {
         InMemoryProfileTable table = requireTable(id);
         requireRow(table, id);
-        long result = table.addToLong(id.getProfileName(), field, delta);
+        SharedProfiles cluster = sharing(id.getProfileTableName());
+        long result;
+        if (cluster != null) {
+            result = (Long) updateShared(cluster, id, field,
+                    old -> (old instanceof Long n ? n : 0L) + delta);
+        } else {
+            result = table.addToLong(id.getProfileName(), field, delta);
+            markDirty(id);
+        }
         queueEvent(id.getProfileTableName(), id.getProfileName(),
                 new ProfileUpdatedEvent(id, field, System.currentTimeMillis()));
         return result;
@@ -459,10 +532,28 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
         }
         InMemoryProfileTable table = requireTable(id);
         requireRow(table, id);
-        Object result = table.updateField(id.getProfileName(), field, fn);
+        SharedProfiles cluster = sharing(id.getProfileTableName());
+        Object result;
+        if (cluster != null) {
+            result = updateShared(cluster, id, field, fn);
+        } else {
+            result = table.updateField(id.getProfileName(), field, fn);
+        }
+        markDirty(id);
         queueEvent(id.getProfileTableName(), id.getProfileName(),
                 new ProfileUpdatedEvent(id, field, System.currentTimeMillis()));
         return result;
+    }
+
+    /** The result of the run of {@code fn} that took effect; it may run more than once. */
+    private static Object updateShared(SharedProfiles cluster, ProfileID id, String field,
+            UnaryOperator<Object> fn) {
+        Object[] result = new Object[1];
+        boolean exists = cluster.update(id, field, old -> result[0] = fn.apply(old));
+        if (!exists) {
+            throw new ProfileNotFoundException(id);
+        }
+        return result[0];
     }
 
     /** {@inheritDoc} */
@@ -472,8 +563,20 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
         ProfileFieldTypes.assertAllowed(field, update);
         InMemoryProfileTable table = requireTable(id);
         requireRow(table, id);
-        boolean swapped = table.compareAndSetField(id.getProfileName(), field, expect, update);
+        SharedProfiles cluster = sharing(id.getProfileTableName());
+        boolean swapped;
+        if (cluster != null) {
+            boolean[] matched = new boolean[1];
+            updateShared(cluster, id, field, old -> {
+                matched[0] = Objects.equals(old, expect);
+                return matched[0] ? update : SharedProfiles.KEEP;
+            });
+            swapped = matched[0];
+        } else {
+            swapped = table.compareAndSetField(id.getProfileName(), field, expect, update);
+        }
         if (swapped) {
+            markDirty(id);
             queueEvent(id.getProfileTableName(), id.getProfileName(),
                     new ProfileUpdatedEvent(id, field, System.currentTimeMillis()));
         }
@@ -564,18 +667,23 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
         if (table == null) {
             throw new IllegalStateException("No profile table: " + id.getProfileTableName());
         }
-        // C3 — capture old value for transactional undo before the write.
-        SbbTransactionContext tx = ActivityContextTransactionRegistry.current();
-        if (tx != null && tx.isActive()) {
-            Object oldValue = table.readField(id.getProfileName(), fieldName);
-            tx.recordProfileWrite(id, fieldName, oldValue);
+        SbbTransactionContext tx = SharedProfiles.activeTransaction();
+        SharedProfiles cluster = sharing(id.getProfileTableName());
+        if (cluster != null) {
+            // Visible here at once, on the other nodes after the commit; a rollback returns
+            // to what the cluster holds.
+            cluster.write(table, id, fieldName, value, tx);
+        } else {
+            // C3 — capture old value for transactional undo before the write.
+            if (tx != null) {
+                Object oldValue = table.readField(id.getProfileName(), fieldName);
+                tx.recordProfileWrite(id, fieldName, oldValue);
+            }
+            // C7 validation + index maintenance happens inside table.writeField
+            table.writeField(id.getProfileName(), fieldName, value);
         }
-        // C7 validation + index maintenance happens inside table.writeField
-        table.writeField(id.getProfileName(), fieldName, value);
         // Mark dirty for write-behind (O(1), non-blocking)
-        if (durableStore != null) {
-            dirtySet.add(id);
-        }
+        markDirty(id);
         // C5 event notification (non-blocking coalescing buffer)
         notifyFieldWrite(id.getProfileTableName(), id.getProfileName(), fieldName);
     }
@@ -586,11 +694,16 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
 
     /**
      * {@inheritDoc}
+     * In shared mode: sends the pending writes to the cluster.
      * In durable mode: drains the dirty set to the durable store synchronously.
      * In memory-only mode: no-op (correct — nothing to flush).
      */
     @Override
     public void flushSync(long timeout, TimeUnit unit) {
+        SharedProfiles cluster = shared;
+        if (cluster != null) {
+            cluster.flush();
+        }
         if (durableStore == null) {
             return;
         }
@@ -612,6 +725,10 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
      *         {@code false} when the flush threw an exception
      */
     public boolean flushSyncBoolean(long timeoutMs) {
+        SharedProfiles cluster = shared;
+        if (cluster != null) {
+            cluster.flush();
+        }
         if (durableStore == null) {
             return true;
         }
@@ -680,6 +797,36 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
         }
     }
 
+    /**
+     * Share the profile tables with the other nodes of the cluster, now and for tables
+     * created later. Rows this node has already are published unless the cluster has them;
+     * then the cluster's row wins. {@code null} returns to profiles of this node only.
+     */
+    public synchronized void setSharedStore(SharedProfileStore store) {
+        SharedProfiles previous = shared;
+        if (previous != null) {
+            shared = null;
+            previous.close();
+        }
+        if (store == null) {
+            return;
+        }
+        SharedProfiles cluster = new SharedProfiles(store, tables, id -> new GenericProfile(this,
+                id.getProfileTableName(), id.getProfileName()), this::markDirty);
+        shared = cluster;
+        for (InMemoryProfileTable table : tables.values()) {
+            if (cluster.covers(table.getProfileTableName())) {
+                cluster.attach(table);
+            }
+        }
+        LOG.info("Profiles are shared with the cluster through {}", store.getClass().getSimpleName());
+    }
+
+    /** @return {@code true} when the profile tables are shared with other nodes. */
+    public boolean isShared() {
+        return shared != null;
+    }
+
     /** @return {@code true} when a durable store is installed (write-behind active). */
     public boolean isDurableMode() {
         return durableStore != null;
@@ -741,16 +888,35 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
                 Map<String, Map<String, Object>> tableData = durableStore.loadTable(tableName);
                 for (Map.Entry<String, Map<String, Object>> row : tableData.entrySet()) {
                     String profileName = row.getKey();
-                    if (!table.containsProfile(profileName)) {
-                        // Re-create a bare profile shell and restore field state
-                        com.microjainslee.api.ProfileAbstractCmp shell =
-                                new com.microjainslee.api.ProfileAbstractCmp() {};
-                        shell.bindProfile(tableName, profileName);
-                        if (table.put(profileName, shell)) {
-                            for (Map.Entry<String, Object> field : row.getValue().entrySet()) {
-                                table.writeField(profileName, field.getKey(), field.getValue());
-                            }
+                    Map<String, Object> fields = new HashMap<>(row.getValue());
+                    Object stamp = fields.remove(DURABLE_STAMP);
+                    Object epoch = fields.remove(DURABLE_EPOCH);
+                    SharedProfiles cluster = sharing(tableName);
+                    if (cluster != null) {
+                        // Same run of the cluster: it went on while this node was down and
+                        // knows better. A new run: every node puts back what it saved and the
+                        // newest version of each row stays.
+                        if (!cluster.store().epoch().equals(epoch)) {
+                            cluster.store().seed(new ProfileID(tableName, profileName),
+                                    new SharedProfileStore.Row(fields, stamp instanceof Long l ? l : 0L));
                             rowsLoaded++;
+                        } else if (!table.containsProfile(profileName)) {
+                            markDirty(new ProfileID(tableName, profileName));   // removed meanwhile
+                        }
+                    } else if (!table.containsProfile(profileName)) {
+                        table.apply(profileName, fields, () -> new GenericProfile(this, tableName, profileName));
+                        rowsLoaded++;
+                    }
+                }
+                if (sharing(tableName) != null) {
+                    // What the cluster changed while this node was down is not on its disk.
+                    for (String row : table.snapshotProfiles().keySet()) {
+                        ProfileID id = new ProfileID(tableName, row);
+                        Map<String, Object> saved = tableData.get(row);
+                        Map<String, Object> now = durableFields(id, Map.of());
+                        if (saved == null || !Objects.equals(saved.get(DURABLE_STAMP), now.get(DURABLE_STAMP))
+                                || !Objects.equals(saved.get(DURABLE_EPOCH), now.get(DURABLE_EPOCH))) {
+                            markDirty(id);
                         }
                     }
                 }
@@ -810,7 +976,7 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
                 if (snap == null) {
                     mutations.add(ProfileMutation.delete(id));
                 } else {
-                    mutations.add(ProfileMutation.upsert(id, snap));
+                    mutations.add(ProfileMutation.upsert(id, durableFields(id, snap)));
                 }
             }
         }
@@ -829,6 +995,18 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
         }
     }
 
+    private Map<String, Object> durableFields(ProfileID id, Map<String, Object> fields) {
+        SharedProfiles cluster = sharing(id.getProfileTableName());
+        SharedProfileStore.Row row = cluster == null ? null : cluster.store().get(id);
+        if (row == null) {
+            return fields;
+        }
+        Map<String, Object> marked = new HashMap<>(fields);
+        marked.put(DURABLE_STAMP, row.stamp());
+        marked.put(DURABLE_EPOCH, cluster.store().epoch());
+        return marked;
+    }
+
     /**
      * Drop every table and release the {@link ProfileFieldStoreLocator} binding.
      * Tests and shutdown hooks call this for a clean state.
@@ -838,6 +1016,7 @@ public final class InMemoryProfileFacility implements ProfileTablePort, ProfileF
      * mode where there is nothing to flush).
      */
     public void shutdown() {
+        setSharedStore(null);
         stopFlusher();
         stopDrain();
         tables.clear();

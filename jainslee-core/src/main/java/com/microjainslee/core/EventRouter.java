@@ -870,6 +870,9 @@ public class EventRouter {
             }
         } finally {
             EventMdc.finish(startNanos, txStatus);
+            if (deliveryMode != EventDeliveryMode.ASYNC_COMMIT) {
+                transaction.abandon();      // no-op unless the delivery timed out
+            }
             ActivityContextTransactionRegistry.clear(transaction);
             // Always clear MDC so pooled / virtual threads don't leak
             // the fields into the next event they handle.

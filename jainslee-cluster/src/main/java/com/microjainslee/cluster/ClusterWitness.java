@@ -80,6 +80,9 @@ public final class ClusterWitness implements AutoCloseable {
         if (!defined.isEmpty()) {
             Ss7DialogClusterCaches.ensureEndpointLeaseCache(clusterManager);
         }
+        if (ClusteredProfileStore.fenced()) {
+            ClusteredProfileStore.joinVote(clusterManager);
+        }
         LOG.info("Cluster witness up node={} voting on {} (members={})", clusterManager.getNodeId(), raNames,
                 clusterManager.getCacheManager().getMembers());
         return new ClusterWitness(clusterManager, defined);

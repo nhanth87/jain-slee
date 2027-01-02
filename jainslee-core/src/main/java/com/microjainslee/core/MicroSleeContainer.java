@@ -26,6 +26,7 @@ import com.microjainslee.api.InitialEventSelector;
 import com.microjainslee.api.OutboundCommand;
 import com.microjainslee.api.PoolableSbb;
 import com.microjainslee.api.ProfileFacility;
+import com.microjainslee.api.SharedProfileStore;
 import com.microjainslee.api.RaBootstrapPort;
 import com.microjainslee.api.RaCommandPort;
 import com.microjainslee.api.annotations.InjectRa;
@@ -1063,7 +1064,9 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
         // Phase 2 — re-register profile locator on start() for stop/start cycles.
         ProfileFieldStoreLocator.set(profileFacility);
         // Phase 2 C2 — eager rehydration from durable store if available.
-        if (profileFacility.isDurableMode()) {
+        // With shared profiles configured the cluster must be up first; see below.
+        boolean shareProfiles = this.configuration.isSharedProfiles() && !profileFacility.isShared();
+        if (profileFacility.isDurableMode() && !shareProfiles) {
             profileFacility.rehydrateFromDurableStore();
         }
         sbbEntityPool.prewarm(sbbEntityPool.getMin());
@@ -1126,6 +1129,12 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
             autoBindClusterManager();
         }
         invokeStartOnClusterManager(this.clusterManager);
+        if (shareProfiles) {
+            installSharedProfileStore(newClusteredProfileStore(this.clusterManager));
+            if (profileFacility.isDurableMode()) {
+                profileFacility.rehydrateFromDurableStore();
+            }
+        }
         // ADR 0007 D8 — stamp the real node id onto every log line. It used to be
         // the literal "local" on all nodes, so two JVMs shipped the same lines and
         // an active/active incident was unactionable.
@@ -1321,6 +1330,9 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
             Class<? extends Sbb> type = (Class<? extends Sbb>) sbb.getClass();
             return acquireEntity(id, type, mask, serviceID);
         }
+        if (sbb != null) {
+            checkSbbRole(sbb.getClass());
+        }
         return registerLegacySbb(id, sbb, mask, serviceID);
     }
 
@@ -1338,6 +1350,7 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
         if (type == null || config == null) {
             throw new IllegalArgumentException("type and config are required");
         }
+        checkSbbRole(type);
         sbbTypeRegistry.register(type, config);
         LOG.info("Registered pooled SBB type {} (maxActive={})", type.getName(), config.getMaxActive());
         // ADR 0004 P0-3 — late registrations (container already started) are
@@ -1350,6 +1363,20 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
     // ──────────────────────────────────────────────────────────
     // ADR 0004 P0-3 — @InjectRa wiring validation (fail fast)
     // ──────────────────────────────────────────────────────────
+
+    /** SBB classes whose JSR-240 role was checked; each class is read and reported once. */
+    private final Set<Class<?>> roleCheckedSbbs = ConcurrentHashMap.newKeySet();
+
+    private void checkSbbRole(Class<?> type) {
+        if (!SleeRoleCheck.isOff() && roleCheckedSbbs.add(type)) {
+            try {
+                SleeRoleCheck.enforce(SleeRoleCheck.checkSbb(type));
+            } catch (IllegalStateException refused) {
+                roleCheckedSbbs.remove(type);   // a retry must be refused again
+                throw refused;
+            }
+        }
+    }
 
     private static final String VALIDATION_MODE_STRICT = "strict";
     private static final String VALIDATION_MODE_WARN = "warn";
@@ -1850,6 +1877,9 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
         String name = endpoint.getRaName();
         if (name == null || name.trim().isEmpty()) {
             throw new IllegalArgumentException("RaEndpointPort.getRaName() must return a non-blank name");
+        }
+        if (!SleeRoleCheck.isOff()) {
+            SleeRoleCheck.enforce(SleeRoleCheck.checkRa(endpoint.getClass()));
         }
         endpointPorts.put(name, endpoint);
         // Always wrap so RaObserver sees @InjectRa / getRaCommandPort traffic.
@@ -3302,6 +3332,33 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
         profileFacility.setDurableStore(store);
         LOG.info("installDurableStore: {}",
                 store != null ? store.getClass().getSimpleName() : "null (memory-only)");
+    }
+
+    /**
+     * Share the Profiles of this container with the other nodes of the cluster: an SBB on any
+     * node reads and changes the same user data. {@code MicroSleeConfiguration.sharedProfiles}
+     * does this at {@link #start()} with the cluster module's {@code ClusteredProfileStore};
+     * call it directly to pass a store of your own.
+     *
+     * @param store the shared rows; {@code null} to keep the Profiles of this node to itself
+     */
+    public synchronized void installSharedProfileStore(SharedProfileStore store) {
+        profileFacility.setSharedStore(store);
+    }
+
+    private static SharedProfileStore newClusteredProfileStore(Object clusterManager) {
+        if (clusterManager == null) {
+            throw new IllegalStateException("sharedProfiles(true) needs a cluster: set clusterEnabled(true) "
+                    + "or bind a ClusterManager before start()");
+        }
+        try {
+            return (SharedProfileStore) Class.forName("com.microjainslee.cluster.ClusteredProfileStore")
+                    .getConstructor(Class.forName("com.microjainslee.cluster.ClusterManager"))
+                    .newInstance(clusterManager);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("sharedProfiles(true) but ClusteredProfileStore cannot be created; "
+                    + "jainslee-cluster must have the version of jainslee-core", e);
+        }
     }
 
     /**

@@ -58,6 +58,7 @@ public class MicroJainsleeRecorder {
                                                             String clusterNodeId,
                                                             String clusterStack,
                                                             String clusterInitialHosts,
+                                                            boolean sharedProfiles,
                                                             int fanInQueueCapacity,
                                                             int fanInDrainBatchSize) {
         MicroSleeConfiguration.Builder builder = MicroSleeConfiguration.builder()
@@ -76,6 +77,7 @@ public class MicroJainsleeRecorder {
                 .clusterEnabled(clusterEnabled)
                 .clusterStack(clusterStack)
                 .clusterInitialHosts(clusterInitialHosts)
+                .sharedProfiles(sharedProfiles)
                 .fanInQueueCapacity(fanInQueueCapacity)
                 .fanInDrainBatchSize(fanInDrainBatchSize);
         if (clusterNodeId != null && !clusterNodeId.isBlank()) {

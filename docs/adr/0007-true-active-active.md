@@ -379,6 +379,7 @@ Rules:
 - `InfinispanProfileStore` is a **single-node file store (SIFS)**, not a
   replicated cache. It cannot be the durable home for active/active state.
   Either a real replicated cache or the app's own Postgres.
+  *(2027-01-02: shared Profiles are available, see [ADR 0008](0008-shared-profiles.md).)*
 
 ### D2 — New: `RaStickyEventBus` — the missing fifth piece
 

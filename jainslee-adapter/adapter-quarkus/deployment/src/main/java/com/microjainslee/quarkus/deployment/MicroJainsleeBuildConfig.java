@@ -74,6 +74,15 @@ public interface MicroJainsleeBuildConfig {
     String clusterInitialHosts();
 
     /**
+     * Share the Profile tables between the nodes of the cluster, so that an SBB on any node
+     * reads and changes the same user data. Needs {@code cluster-enabled}; without it the
+     * container refuses to start. Default: each node has its own Profiles.
+     */
+    @WithName("shared-profiles")
+    @WithDefault("false")
+    boolean sharedProfiles();
+
+    /**
      * ADR 0007 D7 — enable the RA fan-in gateway
      * ({@code 0} = disabled, preserving today's direct RingBuffer behaviour).
      */

@@ -15,6 +15,44 @@ SBB = a Java class containing **business logic**, called by the runtime when eve
 - Sends data out **only** via `RaCommandPort.sendCommand(command)`.
 - Each **entity** (one instance serving one session) runs sequentially on its own virtual thread → code in SBB **needs no locking**.
 
+### Who owns what (JSR-240 roles)
+
+| | Owns | Does not |
+|---|---|---|
+| **SBB** | Service logic; state of *this* session (fields / CMP) | Network, database, files, threads, waiting, statics that change |
+| **RA** | Network **and database** I/O; connections, retries | Service logic, Profiles, calling SBBs |
+| **Profile** | User / subscriber data: plan, balance, registrations, session checkpoint | Synchronous DB access on the event path |
+
+A database is an external system like any other: reach it through an RA command and get the
+rows back as an event, or provision them into a Profile. User data from an SBB:
+
+```java
+private SbbContext ctx;
+
+@Override public void setSbbContext(SbbContext ctx) { this.ctx = ctx; }
+
+private void charge(String msisdn, long cents) {
+    ProfileFacility profiles = ctx.getProfileFacility();   // no MicroSleeContainer needed
+    ProfileLocalObject user = profiles.getProfile(new ProfileID("Subscriber", msisdn));
+    if (user == null) { /* unknown subscriber */ return; }
+    profiles.addToLong(new ProfileID("Billing", msisdn), "balanceCents", -cents);  // never get + set
+}
+```
+
+The container checks this when a type is registered (`SleeRoleCheck`, on the class file):
+`-Djainslee.role-check=warn` (default) logs each class once, `strict` refuses the
+registration, `off` skips it; `-Djainslee.role-check.allow=com.example.A,com.example.B`
+exempts classes. Quarkus also checks during the build, the only time a native image can.
+It reads the SBB, its nested classes and superclasses, **not** the helpers it calls.
+In this repository `RoleArchitectureTest` fails on any new breach.
+
+**In a cluster**, set `sharedProfiles(true)` (Quarkus: `shared-profiles=true` next to
+`cluster-enabled=true`) and every node works on the same user data; the SBB code stays the same
+([ADR 0008](../adr/0008-shared-profiles.md)). Without it Profiles are per node. Declare the
+row class on every node, `createProfileTable(name, UserProfile.class)`, and expect
+`ProfileAlreadyExistsException` when seeding rows: another node may have done it.
+For balances run the witness and set `-Dmicrojainslee.profile.split=fenced` on all members.
+
 ---
 
 ## 2. Standard template — stateless SBB
@@ -190,6 +228,7 @@ Child is cascade-removed when parent is removed.
 
 ## 8. PR checklist
 
+- [ ] Boots with `-Djainslee.role-check=strict`; user data is in a Profile, not in a field or a static map.
 - [ ] SBB imports no Netty/Quarkus/Spring/RA-internal classes — only `com.microjainslee.api.*` + RA events/commands.
 - [ ] No `routeEvent` on just-received event (anti-pattern #1).
 - [ ] `@InjectRa` name matches `getRaName()` — grep to verify.

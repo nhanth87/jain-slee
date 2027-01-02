@@ -18,6 +18,10 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * JAIN-SLEE 1.1 §§ 5.14, 6.8 — logical transaction scoped to one activity context.
@@ -31,6 +35,8 @@ public final class SbbTransactionContext {
     private final InMemoryActivityContext activityContext;
     private final SleeTimerSchedulerBridge timerBridge;
     private final Deque<Runnable> undoActions = new ArrayDeque<Runnable>();
+    /** Called once when the transaction ends: {@code true} committed, {@code false} rolled back. */
+    private final Map<Object, Consumer<Boolean>> endActions = new LinkedHashMap<>();
     private boolean active;
 
     /**
@@ -133,6 +139,7 @@ public final class SbbTransactionContext {
     public void commit() {
         active = false;
         undoActions.clear();
+        end(true);
     }
 
     public void rollback() {
@@ -140,6 +147,34 @@ public final class SbbTransactionContext {
         while (!undoActions.isEmpty()) {
             undoActions.pop().run();
         }
+        end(false);
+    }
+
+    /**
+     * Register an action for the end of this transaction, once per key. Used by writes that
+     * become visible outside this node only when they are committed.
+     */
+    void onEnd(Object key, Consumer<Boolean> action) {
+        synchronized (endActions) {
+            endActions.putIfAbsent(key, action);
+        }
+    }
+
+    /** The delivery ended without a commit or a rollback (it timed out): give its writes up. */
+    void abandon() {
+        if (active) {
+            active = false;
+            end(false);
+        }
+    }
+
+    private void end(boolean committed) {
+        List<Consumer<Boolean>> actions;
+        synchronized (endActions) {
+            actions = List.copyOf(endActions.values());
+            endActions.clear();
+        }
+        actions.forEach(action -> action.accept(committed));
     }
 
     /**

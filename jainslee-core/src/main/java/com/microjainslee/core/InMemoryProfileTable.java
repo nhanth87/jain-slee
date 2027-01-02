@@ -25,6 +25,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 /**
@@ -85,6 +87,9 @@ public final class InMemoryProfileTable implements ProfileTable {
         public String toString() { return "<null>"; }
     };
 
+    /** Creates a row object of the table's class; {@code null} until that class is known. */
+    private volatile Function<String, Profile> rowFactory;
+
     public InMemoryProfileTable(String tableName) {
         if (tableName == null) {
             throw new IllegalArgumentException("tableName is required");
@@ -107,7 +112,7 @@ public final class InMemoryProfileTable implements ProfileTable {
         if (profileName == null) {
             return null;
         }
-        Profile profile = profiles.get(profileName);
+        Profile profile = typed(profileName, profiles.get(profileName));
         if (profile == null) {
             return null;
         }
@@ -121,9 +126,50 @@ public final class InMemoryProfileTable implements ProfileTable {
                 new ArrayList<ProfileLocalObject>(profiles.size());
         for (Map.Entry<String, Profile> entry : profiles.entrySet()) {
             AtomicBoolean alive = rowAlive.getOrDefault(entry.getKey(), new AtomicBoolean(true));
-            snapshot.add(new SimpleProfileLocalObject(entry.getValue(), tableName, alive));
+            snapshot.add(new SimpleProfileLocalObject(typed(entry.getKey(), entry.getValue()), tableName, alive));
         }
         return Collections.unmodifiableCollection(snapshot);
+    }
+
+    /** The class of the rows is known from now on; the first answer wins. */
+    void rowFactory(Function<String, Profile> factory) {
+        if (rowFactory == null) {
+            rowFactory = factory;
+        }
+    }
+
+    /** A row that came from elsewhere becomes an instance of the table's class on first use. */
+    private Profile typed(String profileName, Profile profile) {
+        Function<String, Profile> factory = rowFactory;
+        if (factory == null || !(profile instanceof GenericProfile)) {
+            return profile;
+        }
+        Profile typed = factory.apply(profileName);
+        return profiles.replace(profileName, profile, typed) ? typed : profiles.getOrDefault(profileName, typed);
+    }
+
+    /**
+     * Make the row hold exactly {@code values}, creating it when needed. Goes through
+     * {@link #writeField}, so the indexes follow.
+     *
+     * @return whether anything changed
+     */
+    boolean apply(String profileName, Map<String, Object> values, Supplier<Profile> newRow) {
+        boolean changed = !containsProfile(profileName) && put(profileName, newRow.get());
+        Map<String, Object> old = snapshotFields(profileName);
+        for (Map.Entry<String, Object> e : values.entrySet()) {
+            if (!Objects.deepEquals(old.get(e.getKey()), e.getValue())) {
+                writeField(profileName, e.getKey(), e.getValue());
+                changed = true;
+            }
+        }
+        for (String field : old.keySet()) {
+            if (!values.containsKey(field)) {
+                writeField(profileName, field, null);
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     @Override
@@ -195,14 +241,20 @@ public final class InMemoryProfileTable implements ProfileTable {
     // -----------------------------------------------------------------
 
     /**
-     * Register a secondary index on {@code attributeName}. Idempotent.
-     * Rows already present are NOT back-filled (document: call before provisioning).
+     * Register a secondary index on {@code attributeName}. Idempotent. Rows already present
+     * are indexed too: rows of other nodes and of the durable store arrive at any time.
      */
     void registerIndex(String attributeName) {
         if (attributeName == null) {
             throw new IllegalArgumentException("attributeName is required");
         }
-        indexes.putIfAbsent(attributeName, new ConcurrentHashMap<Object, Set<String>>());
+        if (indexes.putIfAbsent(attributeName, new ConcurrentHashMap<Object, Set<String>>()) != null) {
+            return;
+        }
+        fields.forEach((profileName, row) -> row.computeIfPresent(attributeName, (k, value) -> {
+            updateIndexOnWrite(profileName, attributeName, null, value);
+            return value;
+        }));
     }
 
     /** @return {@code true} when an index on {@code attributeName} has been registered. */
@@ -250,6 +302,7 @@ public final class InMemoryProfileTable implements ProfileTable {
         row.compute(fieldName, (k, current) -> {
             long cur = (current instanceof Long) ? (Long) current : 0L;
             long next = cur + delta;
+            updateIndexOnWrite(profileName, fieldName, current, next);
             result[0] = next;
             return next;
         });

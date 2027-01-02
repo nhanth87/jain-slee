@@ -86,8 +86,9 @@ public final class CoreProfileAccessorBridge implements ProfileAccessorBridge {
                     "No ProfileFieldStore registered; is MicroSleeContainer running?");
         }
         // C3 — capture old value for transactional undo when inside an event delivery.
+        // InMemoryProfileFacility.writeField does that itself.
         SbbTransactionContext tx = ActivityContextTransactionRegistry.current();
-        if (tx != null && tx.isActive()) {
+        if (tx != null && tx.isActive() && !(store instanceof InMemoryProfileFacility)) {
             Object oldValue = store.readField(id, fieldName);
             tx.recordProfileWrite(id, fieldName, oldValue);
         }

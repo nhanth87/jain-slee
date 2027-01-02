@@ -216,6 +216,7 @@ App vẫn có thể `setOutboundSender(...)` để override (test/custom stack).
 | Publish lại event ứng với command vừa nhận | Vòng lặp SBB ↔ RA vô hạn (bug thật của ra-grpc-client) |
 | Gọi ngược business method của SBB | Đảo chiều dependency; SBB nhận input duy nhất qua event |
 | Nuốt lỗi transport im lặng | Log WARN + metric; drop có chủ đích phải thấy được |
+| Đọc hoặc ghi Profile | Dữ liệu user là việc của SBB: bắn event, nhận command (`SleeRoleCheck` sẽ báo) |
 | Giữ `MicroSleeContainer` reference | RA chỉ được biết 3 port. Cần route event → `bootstrap.fireEvent` |
 | Block thread transport (Netty event loop) để chờ SBB | Fire-and-forget; router đã async |
 

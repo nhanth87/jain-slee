@@ -17,6 +17,7 @@ import com.microjainslee.api.Sbb;
 import com.microjainslee.api.annotations.SbbAnnotation;
 import com.microjainslee.core.EventRouter;
 import com.microjainslee.core.MicroSleeContainer;
+import com.microjainslee.core.SleeRoleCheck;
 import com.microjainslee.quarkus.MicroJainsleeProducer;
 import com.microjainslee.quarkus.MicroJainsleeRecorder;
 import io.quarkus.arc.deployment.AdditionalBeanBuildItem;
@@ -74,6 +75,7 @@ public class MicroJainsleeProcessor {
     void registerDiscoveredSbbTypes(MicroJainsleeRecorder recorder,
                                     CombinedIndexBuildItem indexBuildItem,
                                     MicroJainsleeBuildConfig config) {
+        checkSbbRoles(indexBuildItem.getIndex());
         if (!config.registerSbbTypes()) {
             return;
         }
@@ -93,6 +95,22 @@ public class MicroJainsleeProcessor {
             }
         }
         recorder.registerSbbTypes(types);
+    }
+
+    /**
+     * The JSR-240 role check of every application SBB, annotated or not. The container makes
+     * it again at registration, but a native image has no class files left to read.
+     */
+    private static void checkSbbRoles(IndexView index) {
+        if ("off".equalsIgnoreCase(System.getProperty(SleeRoleCheck.MODE_PROPERTY))) {
+            return;
+        }
+        java.util.Set<SleeRoleCheck.Finding> findings = new java.util.LinkedHashSet<>();
+        for (ClassInfo sbb : index.getAllKnownImplementors(SBB_INTERFACE)) {
+            findings.addAll(SleeRoleCheck.checkSbb(
+                    sbb.name().toString(), Thread.currentThread().getContextClassLoader()));
+        }
+        SleeRoleCheck.enforce(findings);
     }
 
     private static final org.jboss.jandex.DotName SBB_INTERFACE =
@@ -133,6 +151,7 @@ public class MicroJainsleeProcessor {
                         buildConfig.clusterNodeId(),
                         buildConfig.clusterStack(),
                         buildConfig.clusterInitialHosts(),
+                        buildConfig.sharedProfiles(),
                         buildConfig.fanInQueueCapacity(),
                         buildConfig.fanInDrainBatchSize());
         // @Singleton, not @ApplicationScoped: these wrap ready-made instances, and an

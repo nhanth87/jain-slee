@@ -216,6 +216,7 @@ App can still `setOutboundSender(...)` to override (test/custom stack).
 | Publish event corresponding to just-received command | Infinite SBB ↔ RA loop (real bug in ra-grpc-client) |
 | Call back into SBB business methods | Reverses dependency; SBB receives input only via events |
 | Silently swallow transport errors | Log WARN + metric; intentional drops must be visible |
+| Read or write Profiles | User data is the SBB's business: fire an event, take a command (`SleeRoleCheck` reports it) |
 | Hold `MicroSleeContainer` reference | RA only knows 3 ports. Need to route event → `bootstrap.fireEvent` |
 | Block transport thread (Netty event loop) waiting for SBB | Fire-and-forget; router is already async |
 

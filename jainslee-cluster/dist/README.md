@@ -32,6 +32,10 @@ Expected: `Cluster witness up node=witness-1 voting on [ra-jss7]`, and a view
 of 3 members on every node. `ra-names` must list the RA names whose leases the
 witness votes on (the RA's `raName`, default `ra-jss7`).
 
+Nodes that share their Profiles with `-Dmicrojainslee.profile.split=fenced` (ADR 0008) need the
+witness's vote for them too: add
+`MICROJANSLEE_JAVA_OPTS=-Dmicrojainslee.profile.split=fenced`. It stores no Profile rows.
+
 ## systemd
 
 ```bash

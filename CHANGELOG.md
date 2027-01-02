@@ -38,6 +38,38 @@ after a crash of either.
 - **A frozen node is replaced in about 4.5 s** (was 48 s) and fences itself when it resumes.
 - **Watchdog** for the witness, and `ClusterWatchdog` + `microjainslee-node@.service` for nodes.
 
+### JSR-240 roles — 2027-01-02
+
+- **`SleeRoleCheck`** (`jainslee-core`): an SBB that does network, database or file I/O, makes
+  threads, waits, or keeps shared state, and an RA that touches Profiles, SBBs or the container,
+  are reported when they are registered; with `adapter-quarkus` SBBs also during the build.
+  `-Djainslee.role-check=warn|strict|off` (default `warn`: applications log new warnings at
+  boot, nothing else changes), `-Djainslee.role-check.allow=<classes>`.
+- **`RoleArchitectureTest`** (`jainslee-tck-harness`) holds this repository to the same split.
+  One breach is left in its list, `IspnMsClientSbb` (ADR 0002).
+- The examples follow the split: subscriber tiers, SIP registrations, CMR sessions and counters
+  moved from SBB fields, static maps and bootstrap maps into Profiles; the USSD gateways no
+  longer sleep in a handler.
+- **Fixed:** the three USSD gateway examples never answered `POST /api/ussd/begin`; they answer
+  202, 400 or 404 through the RA now, and a dialogue runs on its own null activity.
+- **Fixed:** `example/grpc-simulator` ended right after its start, and the examples called its
+  service by another name (the `package` in `ussd_menu.proto`), so no menu ever arrived.
+
+### Profiles shared by the cluster — 2027-01-02 (ADR 0008)
+
+- **`sharedProfiles(true)`** (Quarkus `shared-profiles`): an SBB on any node reads and changes
+  the same user data. Create, remove, `addToLong`, `updateField` and `compareAndSetField` are
+  atomic across the cluster; field writes are replicated after the commit without making the
+  SBB wait. Default off.
+- `-Dmicrojainslee.profile.split=available|fenced`, `-Dmicrojainslee.profile.local-tables`.
+- `ProfileFacility.createProfileTable(name, class)`: rows of other nodes, and rows read back
+  from the durable store, are instances of the class.
+- **Fixed, also without a cluster:** `addToLong`, `updateField`, `compareAndSetField`,
+  `createProfile`, `removeProfile` and `removeProfileTable` did not reach the durable store
+  unless a field of the row was set as well: a restart could lose a charge or bring a removed
+  row back. `registerIndex` now indexes rows that exist already, and `addToLong` keeps the
+  index of its field.
+
 ### Fixed
 
 - **`ra-jss7`: a dialog's session ends when the stack releases the dialog.** A dialog the

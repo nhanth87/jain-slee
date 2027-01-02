@@ -93,6 +93,20 @@ public interface ProfileFacility {
     void createProfileTable(String tableName);
 
     /**
+     * Provision a profile table and declare the class of its rows. Call it on every node:
+     * a row that was created by another node, or read back from the durable store, is an
+     * instance of this class then. Without it such a row only offers
+     * {@link Profile#getCmpField(String)} and {@link Profile#setCmpField(String, Object)}
+     * until this node has created a row of the table itself.
+     *
+     * @param tableName    logical name of the new table
+     * @param profileClass the class of its rows
+     */
+    default void createProfileTable(String tableName, Class<? extends Profile> profileClass) {
+        createProfileTable(tableName);
+    }
+
+    /**
      * Drop a profile table and all rows it contains. Idempotent: dropping a
      * non-existent table is a no-op.
      *
@@ -156,8 +170,7 @@ public interface ProfileFacility {
      * Register a secondary index on {@code attributeName} for the given table.
      * The index is maintained incrementally on every subsequent
      * {@link Profile#setCmpField(String, Object)} write. Rows already
-     * in the table at registration time are NOT back-filled; call
-     * {@code registerIndex} before provisioning rows, or provision after.
+     * in the table at registration time are indexed too.
      *
      * <p>Calling this method more than once for the same (table, attribute)
      * pair is idempotent.
@@ -296,9 +309,9 @@ public interface ProfileFacility {
     // -----------------------------------------------------------------------
 
     /**
-     * Request a synchronous flush of any dirty profile state to the durable
-     * store. In the current in-memory-only implementation this is a no-op.
-     * Phase 2 will implement real write-behind flush semantics (C1, C6.2).
+     * Write every pending change now: to the other nodes when the tables are shared
+     * ({@link SharedProfileStore}) and to the durable store when there is one. A no-op when
+     * the profiles are kept in memory only.
      *
      * @param timeout maximum time to wait for flush completion
      * @param unit    time unit for {@code timeout}

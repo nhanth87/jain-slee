@@ -55,6 +55,16 @@ after a crash of either.
 - **Fixed:** `example/grpc-simulator` ended right after its start, and the examples called its
   service by another name (the `package` in `ussd_menu.proto`), so no menu ever arrived.
 
+### One Quarkus build for every node — 2027-01-02
+
+- `microjainslee.container.cluster-node-id` and `cluster-initial-hosts` are read again when the
+  application starts (environment, `-D`, external configuration). Before, both were fixed in the
+  build: the same build on two machines gave two nodes with one id. Without a value the node id
+  is the host name of the machine it runs on, no longer that of the build or `local`.
+- `MicroSleeContainer.setClusterIdentity(nodeId, initialHosts)` before `start()`, and
+  `MicroSleeConfiguration.toBuilder()`.
+- README: all flags in one place.
+
 ### Profiles shared by the cluster — 2027-01-02 (ADR 0008)
 
 - **`sharedProfiles(true)`** (Quarkus `shared-profiles`): an SBB on any node reads and changes

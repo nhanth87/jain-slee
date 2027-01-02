@@ -55,10 +55,13 @@ public interface MicroJainsleeBuildConfig {
      * traceable across restarts. Also the identity used by the dialog-lease
      * fencing ({@code ownerBootEpochMs} distinguishes incarnations of the same
      * id).
+     *
+     * <p>Read again when the application starts, like {@code cluster-initial-hosts}: one
+     * build serves every node, e.g. with {@code MICROJAINSLEE_CONTAINER_CLUSTER_NODE_ID}.
+     * Default: the host name of the machine it runs on.
      */
     @WithName("cluster-node-id")
-    @WithDefault("${hostname:local}")
-    String clusterNodeId();
+    Optional<String> clusterNodeId();
 
     /** ADR 0007 P1 — JGroups transport flavour: {@code tcp} or {@code udp}. */
     @WithName("cluster-stack")
@@ -67,7 +70,7 @@ public interface MicroJainsleeBuildConfig {
 
     /**
      * ADR 0007 P1 — comma-separated JGroups TCPPING initial hosts, e.g.
-     * {@code host1[7800],host2[7800]}.
+     * {@code host1[7800],host2[7800]}. A value given when the application starts wins.
      */
     @WithName("cluster-initial-hosts")
     @WithDefault("localhost[7800]")

@@ -119,6 +119,37 @@ public final class MicroSleeConfiguration {
         return new Builder();
     }
 
+    /** A builder that starts with these settings. */
+    public Builder toBuilder() {
+        Builder copy = new Builder();
+        copy.eventRouterBufferSize = eventRouterBufferSize;
+        copy.fanInQueueCapacity = fanInQueueCapacity;
+        copy.fanInDrainBatchSize = fanInDrainBatchSize;
+        copy.preferVirtualThreads = preferVirtualThreads;
+        copy.sbbPoolMin = sbbPoolMin;
+        copy.sbbPoolMax = sbbPoolMax;
+        copy.sbbPerVirtualThread = sbbPerVirtualThread;
+        copy.sbbTypePoolMinIdle = sbbTypePoolMinIdle;
+        copy.eventDeliveryMode = eventDeliveryMode;
+        copy.txEnabled = txEnabled;
+        copy.clusterEnabled = clusterEnabled;
+        copy.clusterStack = clusterStack;
+        copy.clusterInitialHosts = clusterInitialHosts;
+        copy.sharedProfiles = sharedProfiles;
+        copy.nodeId = nodeId;
+        copy.codegenEnabled = codegenEnabled;
+        copy.deployDir = deployDir;
+        copy.tracePinnedThreads = tracePinnedThreads;
+        copy.offHeapEnabled = offHeapEnabled;
+        copy.offHeapStorageDir = offHeapStorageDir;
+        copy.sbbSupervisionEnabled = sbbSupervisionEnabled;
+        copy.sbbRestartMaxAttempts = sbbRestartMaxAttempts;
+        copy.sbbRestartBackoffBaseMs = sbbRestartBackoffBaseMs;
+        copy.sbbRestartBackoffMaxMs = sbbRestartBackoffMaxMs;
+        copy.sbbRestartReplayCapacity = sbbRestartReplayCapacity;
+        return copy;
+    }
+
     public static MicroSleeConfiguration defaults() {
         return builder().build();
     }

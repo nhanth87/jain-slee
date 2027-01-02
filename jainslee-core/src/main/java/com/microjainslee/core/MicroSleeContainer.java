@@ -87,7 +87,7 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
         CREATED, STARTED, STOPPED
     }
 
-    private final MicroSleeConfiguration configuration;
+    private volatile MicroSleeConfiguration configuration;
     // Production P2.2 — the activity context naming facility is
     // mutable so a clustered (Infinispan-backed) implementation
     // can be installed after construction through
@@ -3132,6 +3132,28 @@ public final class MicroSleeContainer implements SessionRecoveryService.Rehydrat
 
     public ServiceRegistry getServiceRegistry() {
         return serviceRegistry;
+    }
+
+    /**
+     * Name this node and its peers after the container was made, for hosts that build it before
+     * they know which node they are (Quarkus makes it at build time). Only before
+     * {@link #start()}; the cluster is joined there.
+     *
+     * @param nodeId       this node, {@code null} keeps the configured one
+     * @param initialHosts JGroups discovery hosts, {@code null} keeps the configured ones
+     */
+    public synchronized void setClusterIdentity(String nodeId, String initialHosts) {
+        if (state == State.STARTED) {
+            throw new IllegalStateException("the container has started as node " + resolveNodeIdLabel());
+        }
+        MicroSleeConfiguration.Builder changed = configuration.toBuilder();
+        if (nodeId != null) {
+            changed.nodeId(nodeId);
+        }
+        if (initialHosts != null) {
+            changed.clusterInitialHosts(initialHosts);
+        }
+        this.configuration = changed.build();
     }
 
     public MicroSleeConfiguration getConfiguration() {

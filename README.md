@@ -158,6 +158,8 @@ appAiAgent.install(aiConfig, telemetry, guardian);          // explain everythin
 
 ---
 
+> ⚙️ All `-D` flags, Quarkus keys and witness variables: [**Flags**](#flags--every-switch-in-one-place)
+
 ## Quick start (5 lines)
 
 ```java
@@ -326,6 +328,181 @@ cd example/example-quarkus-sip && mvn quarkus:dev
 
 ---
 
+## Flags — every switch in one place
+
+Three ways to set one; they are not interchangeable:
+
+| Where | Form | Note |
+| ----- | ---- | ---- |
+| JVM system property | `java -Djainslee.…` / `-Dmicrojainslee.…` | Read from the command line only. Putting one of these in `application.properties` has **no** effect |
+| Quarkus | `microjainslee.container.…` in `application.properties` | **Fixed at build time**: changing it later does nothing, build again. Two exceptions, `cluster-node-id` and `cluster-initial-hosts`: a value given when the application starts wins |
+| Java | `MicroSleeConfiguration.builder()…` | Plain Java, tests, a `@Primary` Spring bean |
+
+### Copy-paste: two nodes and a witness
+
+```properties
+# application.properties — one build for all nodes
+microjainslee.container.cluster-enabled=true
+microjainslee.container.shared-profiles=true
+```
+
+```bash
+# each node with its own name (or -Dmicrojainslee.container.cluster-node-id=ss7-1)
+# "fenced" when Profiles hold balances or quotas; the same value on ALL members
+MICROJAINSLEE_CONTAINER_CLUSTER_NODE_ID=ss7-1 \
+MICROJAINSLEE_CONTAINER_CLUSTER_INITIAL_HOSTS='ss7-1[7800],ss7-2[7800],witness-1[7800]' \
+java -Dmicrojainslee.profile.split=fenced -jar quarkus-run.jar
+
+# the witness, on a third machine
+MICROJANSLEE_NODE_ID=witness-1 \
+MICROJANSLEE_INITIAL_HOSTS='ss7-1[7800],ss7-2[7800],witness-1[7800]' \
+MICROJANSLEE_JAVA_OPTS='-Dmicrojainslee.profile.split=fenced' \
+./dist/cluster-witness/run.sh
+```
+
+Without the witness both nodes stop their SS7 links in a split, **and** the survivor stops after
+a crash. Details: [ADR 0007 §6](docs/adr/0007-true-active-active.md),
+[ADR 0008](docs/adr/0008-shared-profiles.md), [witness](jainslee-cluster/dist/README.md).
+
+**Quarkus with the cluster needs Infinispan 15.2.6.** `quarkus-bom` forces parts of version 16, and
+the start fails with `NoClassDefFoundError: …StreamingMarshaller` or `NoSuchMethodError`. Import
+this in `dependencyManagement` of the application, **before** `quarkus-bom`:
+
+```xml
+<dependency>
+  <groupId>org.infinispan</groupId>
+  <artifactId>infinispan-bom</artifactId>
+  <version>15.2.6.Final</version>
+  <type>pom</type>
+  <scope>import</scope>
+</dependency>
+```
+
+With Micrometer on the class path the start also logs `NoClassDefFoundError: …/UFC_NB`: Infinispan's
+own JGroups metrics are missing then, the cluster works.
+
+### Cluster (`-D`)
+
+| Flag | Default | Effect |
+| ---- | ------- | ------ |
+| `microjainslee.profile.split` | `available` | Shared Profiles in a split network. `available`: both sides write, afterwards the newest version of each row wins and the other is lost. `fenced`: the side without a majority cannot write; needs the witness. Same value on every member |
+| `microjainslee.profile.local-tables` | none | Comma-separated Profile tables that stay local to each node |
+| `microjainslee.profile.replication-window-ms` | `5` | How long field writes are collected before they are replicated |
+| `microjainslee.cluster.fd-timeout-ms` | `3000` | Silence after which a member is suspected; at least 4 × `fd-interval-ms` |
+| `microjainslee.cluster.fd-interval-ms` | `500` | Heartbeat interval |
+| `microjainslee.cluster.fd-verify-ms` | `1000` | Last check before a member is excluded. Detection ≈ timeout + interval + verify = 4.5 s |
+| `microjainslee.cluster.merge-min-ms` / `microjainslee.cluster.merge-max-ms` | `1000` / `3000` | How often the parts of a split look for each other |
+| `microjainslee.cluster.remote-timeout-ms` | `7500` | Bound of one replicated write; must be longer than the detection |
+| `microjainslee.watchdog.interval-ms` / `microjainslee.watchdog.timeout-ms` | `2000` / `2000` | systemd watchdog probe (`ClusterWatchdog`): period, and longest answer time |
+| `jainslee.ra.sticky.forward` | `false` | `true`: a command for a session owned by another node is sent to that node instead of being rejected |
+| `jainslee.ra.sticky.forward.events` | `true` | Responses are routed to the node that holds the client's connection |
+| `jainslee.sbb.checkpoint.debounce-ms` | `50` | SBB state replication: changes within this window are written once |
+| `jainslee.sbb.checkpoint.on-release` | `false` | `true`: replicate on every release (old behaviour, slower) |
+
+All members must use the same `microjainslee.cluster.*` values.
+
+### Witness (`jainslee-cluster/dist/run.sh`)
+
+| Variable | Flag it sets | Default |
+| -------- | ------------ | ------- |
+| `MICROJANSLEE_NODE_ID` | `microjainslee.container.cluster-node-id` | `witness-1` |
+| `MICROJANSLEE_STACK` | `microjainslee.container.cluster-stack` | `tcp` |
+| `MICROJANSLEE_INITIAL_HOSTS` | `microjainslee.container.cluster-initial-hosts` | empty |
+| `MICROJANSLEE_WITNESS_RA_NAMES` | `microjainslee.witness.ra-names` | `ra-jss7` |
+| `MICROJANSLEE_JAVA_OPTS` | any other `-D` | empty |
+
+The variables of the witness are spelled `MICROJANSLEE`, without the "I" of "JAIN"; those of a Quarkus
+node are `MICROJAINSLEE_…`. The witness is plain Java,
+so here the `microjainslee.container.*` keys do work as `-D`.
+
+### SS7 (`ra-jss7`, `-D`)
+
+| Flag | Default | Effect |
+| ---- | ------- | ------ |
+| `jainslee.ra.jss7.endpoint.lone-start` | `false` | `true`: a node that starts alone opens its SCTP links without a majority. Two nodes can then own one link: at your own risk |
+| `jainslee.ra.jss7.endpoint.fence-debounce-ms` | `100` | Time without a majority before the links are closed |
+| `jainslee.ra.jss7.endpoint.takeover-grace-ms` | `1600` (computed) | Wait before the other node's link is opened: 2 × `fd-interval-ms` + debounce + 500. At least debounce + 250 |
+| `sctp.backend` | `FSTACK_DPDK` | SCTP implementation: `FSTACK_DPDK` or `NETTY_KERNEL`. `NETTY_KERNEL` is refused in a native image |
+| `sctp.persist.dir`, `m3ua.persist.dir` | working directory | Where the jSS7 stack keeps its generated SCTP and M3UA files; on a cluster node they are deleted at start |
+| `ra.jss7.sctp.impl` | none | Class name of an SCTP `Management`; wins over `sctp.backend` |
+
+### Runtime (`-D`)
+
+| Flag | Default | Effect |
+| ---- | ------- | ------ |
+| `jainslee.role-check` | `warn` | JSR-240 roles: SBBs that do I/O or wait, RAs that touch Profiles. `strict` stops the start (in Quarkus also the build), `off` skips it |
+| `jainslee.role-check.allow` | none | Comma-separated classes the role check ignores |
+| `jainslee.inject-ra.validation` | `strict` | `@InjectRa` names without an RA: `strict` stops the start, `warn` logs, `off` skips |
+| `jainslee.root-removal` | `spec` | `off`: root SBBs stay after their last activity ended. Not JSR-240 compliant, leaks unless you remove them |
+| `jainslee.mdc.enabled` | automatic | Log context per event. Automatic = on when `com.microjainslee.core` logs at DEBUG; costs throughput |
+| `jainslee.sbb.entity-map` | `jctools` | `chm`: `ConcurrentHashMap` for the entity table |
+| `jainslee.offheap.segment-slots` | `0` (automatic) | Entities per off-heap segment for `@OffHeap` SBBs |
+| `jainslee.deploy.dir` | `${java.io.tmpdir}/slee-deploy` | Generated SBB classes, for pools made without `deployDir(…)` |
+| `microjainslee.monitor.app-name` | `Digicom-ET USSDGW` | Title of the monitoring window |
+
+### Container settings
+
+Quarkus: prefix `microjainslee.container.`, fixed at build time except ①. Java: the builder method.
+
+| Quarkus key | `MicroSleeConfiguration` | Default | Effect |
+| ----------- | ------------------------ | ------- | ------ |
+| `cluster-enabled` | `clusterEnabled` | `false` | Infinispan + JGroups; needs `jainslee-cluster` |
+| `cluster-node-id` ① | `nodeId` | host name (Quarkus), random (Java) | Must be different on each node and stay the same over restarts |
+| `cluster-stack` | `clusterStack` | `tcp` | `tcp` or `udp` |
+| `cluster-initial-hosts` ① | `clusterInitialHosts` | `localhost[7800]` | All members, the witness too |
+| `shared-profiles` | `sharedProfiles` | `false` | One copy of the Profiles for all nodes; needs the cluster |
+| `buffer-size` | `eventRouterBufferSize` | `2048` | Event ring, a power of two |
+| `event-delivery` | `eventDeliveryMode` | `sync` | `async` (`ASYNC_COMMIT`): the router does not wait for the SBB. `inline`: tests only |
+| `prefer-virtual-threads` | `preferVirtualThreads` | `true` | |
+| `sbb-per-virtual-thread` | `sbbPerVirtualThread` | `true` | One virtual thread per SBB entity |
+| `sbb-pool-min` / `sbb-pool-max` | `sbbPoolMin` / `sbbPoolMax` | `16` / `4096` | SBB entities kept warm / at most |
+| `sbb-type-pool-min-idle` | `sbbTypePoolMinIdle` | `0` | Idle instances kept per SBB type |
+| `fan-in-queue-capacity` | `fanInQueueCapacity` | `0` (off) | Bounded queue in front of the router: pushes back on RAs when full |
+| `fan-in-drain-batch-size` | `fanInDrainBatchSize` | `64` | Events taken from that queue at once |
+| `offheap-enabled` | `offHeapEnabled` | `true` | Honour `@OffHeap` |
+| `offheap-storage-dir` | `offHeapStorageDir` | `${java.io.tmpdir}/slee-offheap` | Files of memory-mapped arenas |
+| `deployment.register-sbb-types` | — | `true` | Register `@SbbAnnotation` classes at start |
+| `deployment.scan.enabled` | — | `false` | CDI beans for SBBs with a public no-argument constructor |
+| `deployment.scan.includes` / `deployment.scan.excludes` | — | all / none | Substrings of class names |
+| `ra-registrations` | `container.registerRa(…)` | none | Comma-separated RA classes |
+| `event-to-sbb-mappings` | `container.mapEventToSbb(…)` | none | `com.example.BeginEvent=SessionSbb,…` |
+| — | `txEnabled` | `false` | JTA transaction per delivery; needs `jainslee-tx` |
+| — | `codegenEnabled`, `deployDir` | `true`, `${java.io.tmpdir}/slee-deploy` | Generated CMP classes |
+| — | `sbbSupervisionEnabled` | `true` | Restart SBBs that hang or keep failing |
+| — | `sbbRestartMaxAttempts` | `3` | Then the entity is removed and an alarm raised |
+| — | `sbbRestartBackoffBaseMs` / `sbbRestartBackoffMaxMs` | `100` / `3200` | Delay between restarts |
+| — | `sbbRestartReplayCapacity` | `256` | Events kept for an entity while it restarts; `0` = none |
+| — | `tracePinnedThreads` | `false` | Sets `jdk.tracePinnedThreads`, which JDK 24 and later ignore: use the JFR event `jdk.VirtualThreadPinned` |
+
+**Spring Boot** (`application.properties`): `microjainslee.event-router.buffer-size` (`1024`),
+`microjainslee.event-router.prefer-virtual-threads` (`true`), `microjainslee.sbb-pool.min` (`16`),
+`.max` (`1024`), `.per-virtual-thread` (`true`), `microjainslee.event-to-sbb-mappings.<event>=<sbb>`,
+`microjainslee.ra-registrations`. There are no cluster keys: define your own
+`@Primary` `MicroSleeConfiguration` bean under another name.
+
+**Jakarta EE** (`-D`): `microjainslee.config.` + `eventRouterBufferSize`, `preferVirtualThreads`,
+`sbbPerVirtualThread`, `sbbPoolMin`, `sbbPoolMax`. No cluster keys.
+
+### AI agent and microservice mode
+
+| Key | Default | Effect |
+| --- | ------- | ------ |
+| `microjainslee.ai.enabled` | `false` | |
+| `microjainslee.ai.mode` | `ADVISORY` | `ADVISORY`, `SEMI_AUTO`, `FULL_AUTO` |
+| `microjainslee.ai.api-key` | `$MICROJAINSLEE_AI_API_KEY`, then `$DEEPSEEK_API_KEY` | Use the variable, not a committed file |
+| `microjainslee.ai.base-url` / `microjainslee.ai.model` | `https://api.deepseek.com/v1` / `deepseek-chat` | |
+| `microjainslee.ai.interval-seconds` / `microjainslee.ai.timeout-seconds` | `60` / `15` | |
+| `microjainslee.ai.confidence-threshold` | `0.70` | |
+| `microjainslee.ai.action-cooldown-seconds` | `300` | |
+| `JAINSLEE_DEPLOYMENT_CONFIG` or `-Djainslee.deployment.config` | none | Path of the deployment YAML (`jainslee-ms`) |
+| `-Djainslee.deployment.resource` | `deployment.yml` | The same from the class path |
+| `JAINSLEE_NODE_ID` or `-Djainslee.node-id` | none | This node in that YAML |
+
+The `microjainslee.ai.*` keys are read by the application and handed to
+`AIAgentConfig.fromProperties`. Keys of a single RA (e.g. `zalo.*`) are in the README of that RA.
+
+---
+
 ## Architecture
 
 <p align="center"><img src="docs/images/micro-jainslee-architecture.svg" alt="micro-jainslee Architecture" width="880"/></p>
@@ -380,7 +557,7 @@ curl http://localhost:8090/api/telemetry/metrics
 curl http://localhost:8090/api/telemetry/snapshot
 ```
 
-> 📖 Full guide: [`docs/jainslee-telemetry.md`](docs/jainslee-telemetry.md) · Dashboard: [`docs/telemetry-gui.md`](docs/telemetry-gui.md)
+> 📖 Full guide: [`docs/en/jainslee-telemetry.md`](docs/en/jainslee-telemetry.md) · Dashboard: [`docs/en/telemetry-gui.md`](docs/en/telemetry-gui.md)
 
 
 ---

@@ -21,6 +21,11 @@ import com.microjainslee.core.MicroSleeContainer;
 import io.quarkus.runtime.RuntimeValue;
 import io.quarkus.runtime.ShutdownContext;
 import io.quarkus.runtime.annotations.Recorder;
+import org.eclipse.microprofile.config.Config;
+import org.eclipse.microprofile.config.ConfigProvider;
+
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 
 /**
  * Quarkus build-time augmentation recorder for the embedded micro JAIN-SLEE container.
@@ -33,6 +38,9 @@ import io.quarkus.runtime.annotations.Recorder;
 public class MicroJainsleeRecorder {
 
     private static final org.jboss.logging.Logger LOG = org.jboss.logging.Logger.getLogger(MicroJainsleeRecorder.class);
+
+    private static final String NODE_ID_KEY = "microjainslee.container.cluster-node-id";
+    private static final String INITIAL_HOSTS_KEY = "microjainslee.container.cluster-initial-hosts";
 
     private static volatile MicroSleeContainer container;
     private static volatile EventRouter eventRouter;
@@ -110,11 +118,40 @@ public class MicroJainsleeRecorder {
     /** Start the previously-created container. Idempotent. Called at runtime-init. */
     public void startContainer() {
         if (container != null) {
+            if (container.getState() != MicroSleeContainer.State.STARTED) {
+                applyClusterIdentity(container);
+            }
             LOG.infof("Starting MicroSleeContainer (state=%s)", container.getState());
             container.start();
             LOG.infof("MicroSleeContainer started (state=%s)", container.getState());
         } else {
             LOG.warnf("startContainer() called but container is null");
+        }
+    }
+
+    /**
+     * The container was made with the values of the build. Who this node is differs on each
+     * machine, so a value given now (environment, {@code -D}, external configuration) wins.
+     */
+    private static void applyClusterIdentity(MicroSleeContainer container) {
+        MicroSleeConfiguration built = container.getConfiguration();
+        if (!built.isClusterEnabled()) {
+            return;
+        }
+        Config config = ConfigProvider.getConfig();
+        String nodeId = config.getOptionalValue(NODE_ID_KEY, String.class).orElse(built.getNodeId());
+        if (nodeId == null || nodeId.isBlank()) {
+            nodeId = hostName();
+        }
+        container.setClusterIdentity(nodeId, config.getOptionalValue(INITIAL_HOSTS_KEY, String.class).orElse(null));
+        LOG.infof("Cluster node %s, initial hosts %s", nodeId, container.getConfiguration().getClusterInitialHosts());
+    }
+
+    private static String hostName() {
+        try {
+            return InetAddress.getLocalHost().getHostName();
+        } catch (UnknownHostException e) {
+            throw new IllegalStateException("This machine has no host name: set " + NODE_ID_KEY, e);
         }
     }
 

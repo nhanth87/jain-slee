@@ -148,7 +148,7 @@ public class MicroJainsleeProcessor {
                         // ADR 0007 P1 — cluster wiring, now reachable from
                         // application.properties.
                         buildConfig.clusterEnabled(),
-                        buildConfig.clusterNodeId(),
+                        buildConfig.clusterNodeId().orElse(""),
                         buildConfig.clusterStack(),
                         buildConfig.clusterInitialHosts(),
                         buildConfig.sharedProfiles(),
